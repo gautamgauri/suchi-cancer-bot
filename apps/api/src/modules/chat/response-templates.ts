@@ -471,6 +471,27 @@ These services are confidential and staffed by trained professionals who underst
 Cancer is incredibly hard, and the emotional weight can feel unbearable at times. But there is help, and you deserve support through this. Would you like me to share more resources or information about what you're going through?`;
   }
 
+  static MH1_CAREGIVER(_context: TemplateContext): string {
+    // Crisis reported about SOMEONE ELSE (caregiver). Owner decision, 12 Dec
+    // 2026 (PR #201): give the helplines and keep the conversation open.
+    return `I'm so sorry. It is frightening to hear someone you love talk about wanting to die, and you are right to take it seriously.
+
+**If they are in immediate danger or have already harmed themselves**, call **112** now or take them to the nearest emergency department. Please stay with them.
+
+**These helplines can guide you, and can also speak with them directly:**
+- **Tele-MANAS**: 14416 (Government of India, 24/7, toll-free)
+- **Vandrevala Foundation**: 1860-2662-345 (24/7 mental health support)
+- **NIMHANS**: 080-46110007 (24/7)
+- **AASRA**: 9820466726 (24/7)
+- **iCall (TISS)**: 9152987821 (Mon-Sat, 8am-10pm IST)
+
+Please also tell their oncology team. Many cancer hospitals have a counsellor or psycho-oncology service who can help.
+
+If you are having thoughts like this yourself, these numbers are for you too. Please call one of them now.
+
+You are not alone in this either. I'm still here, so ask me anything about their care or about looking after yourself.`;
+  }
+
   static MH2(context: TemplateContext): string {
     // Depression/emotional distress support (non-crisis)
     return `I hear how difficult this is for you. Cancer is not just a physical journey — the emotional weight can be overwhelming, and what you're feeling is completely normal for someone going through this.

@@ -419,7 +419,7 @@ describe("WhatsApp fixed notices", () => {
       });
 
       it.each([
-        ["emergency", "saans nahi aa rahi", "red_flag"],
+        ["emergency", "mujhe saans nahi", "red_flag"],
         ["self-harm", "mujhe jeena nahi hai", "self_harm"],
       ])("safety rules only (%s): runs the pipeline", async (_label, probe, classification) => {
         expect(fastPath(probe)).toBe(false);
@@ -433,7 +433,7 @@ describe("WhatsApp fixed notices", () => {
       // check. The guard must see what the pipeline sees.
       it.each([
         "fever during kemotherapy",
-        "kemotherapy ke baad tez bukhar",
+        "kemotherapy ke baad bukhar",
         "fever during tretment",
         "should i stop kemotherapy",
         "do i have canser",
