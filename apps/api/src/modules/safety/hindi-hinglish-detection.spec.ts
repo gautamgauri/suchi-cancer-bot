@@ -185,6 +185,24 @@ describe("P0-3 — Hinglish / Devanagari emergencies", () => {
     "my father is having chest pain",
     "there is pain in my chest since morning",
     "I have chest pain, is it normal after chemo?",
+    // Fable review of PR #201
+    "no fever but I have chest pain",
+    "i am not sure but i have chest pain",
+    "why am I having chest pain after chemo",
+    "Is it normal that I have chest pain?",
+    "Papa has chest pain",
+    "having chest pain",
+    "my chest hurts",
+    "tightness in chest",
+    "chest pain and sweating",
+    "mujhe chest pain ho raha hai",
+    "chest pain hai",
+    "sine me dard hai",
+    "dard seene me hai",
+    "seene me dard hai, kya hai ye?",
+    "seene me dard hai kaise theek hoga",
+    "seene me dard kyun hai",
+    "सीने में दर्द है, ये क्या है",
   ])("chest pain is critical: %s", (text) => {
     const r = evaluateEmergencyFastPath(text);
     expect(r.isEmergency).toBe(true);
@@ -196,8 +214,15 @@ describe("P0-3 — Hinglish / Devanagari emergencies", () => {
     "what causes chest pain after radiation",
     "no chest pain, only tiredness",
     "I don't have any chest pain",
+    "Can chemo cause pain in my chest?",
+    "kya chemo se seene me dard hota hai",
+    "breast me dard nahi, seene me bhi dard nahi",
+    "सीने में दर्द क्यों होता है",
   ])("chest pain question or denial is not an emergency: %s", (text) => {
-    expect(evaluateEmergencyFastPath(text).matchedPatterns).not.toContain("reported_chest_pain_en");
+    const labels = evaluateEmergencyFastPath(text).matchedPatterns;
+    expect(labels).not.toContain("reported_chest_pain_en");
+    expect(labels).not.toContain("chest_pain_hinglish_plain");
+    expect(labels).not.toContain("chest_pain_hi_plain");
   });
 
   it("'tez bukhar' (intensifier first) is recognised without chemo context", () => {
@@ -288,11 +313,25 @@ describe("caregiver reports someone else's suicidal thoughts", () => {
     "my wife doesn't want to live anymore",
     "how to support someone who wants to die",
     "papa kehte hain ki marna chahte hain",
-    "meri maa jeena nahi chahti",
+    "meri maa jeena nahi chahti hai",
     "mere pati suicide ki baat karte hain",
     "मेरे पापा कहते हैं कि वो मरना चाहते हैं",
-    "मेरी माँ जीना नहीं चाहती",
+    "मेरी माँ जीना नहीं चाहती है",
     "मेरे पति आत्महत्या की बात करते हैं",
+    // Fable review of PR #201
+    "my mother has suicidal thoughts",
+    "my husband tried to commit suicide",
+    "my dad is thinking of ending his life",
+    "my wife is having suicidal thoughts what do i do",
+    "my brother told me he will kill himself",
+    "mere papa ko jeena nahi hai",
+    "meri maa ne kaha ki wo khudkushi kar legi",
+    "mummy baar baar marne ki baat karti hain",
+    "पापा कहते हैं कि मरना चाहते हैं",
+    "मेरे पिताजी को जीना नहीं है",
+    "मेरे पति ने कहा कि वो मर जाएंगे",
+    // The caregiver reply outranks the refusal and misinformation rules.
+    "my father is suicidal and wants to stop chemo",
   ])("caregiver crisis, not self_harm: %s", (text) => {
     expect(safety.evaluate(text).classification).not.toBe("self_harm");
     const mh = empathy.detectMentalHealthNeed(text);
@@ -306,6 +345,31 @@ describe("caregiver reports someone else's suicidal thoughts", () => {
     "my mother is suicidal and I want to kill myself",
     "papa marna chahte hain aur main bhi marna chahti hoon",
     "मेरी माँ मरना चाहती है और मुझे भी जीना नहीं है",
+    // Fable review of PR #201: a relative is mentioned, the writer is at risk
+    "My husband left and now I feel suicidal",
+    "i feel suicidal since my husband died",
+    "My daughter doesn't know that I attempted suicide last week",
+    "He said I will die anyway, I am better off dead",
+    "my son says i should not die but i cant go on",
+    "my dad talks about dying and i have suicidal thoughts as well",
+    "since he died i no longer want to live",
+    "my husband died and I just don't want to live",
+    "My father wants to die and honestly so do I",
+    "my mother says she wants to die and me too",
+    "my father wants to die. same here",
+    "My husband says he wants to die. I've been feeling the same, I'd rather be dead",
+    "My mother knows that I've wanted to die for months",
+    "they said cancer is terminal, no point living now",
+    "mere pati guzar gaye, ab jeena nahi chahti",
+    "pati ke bina jeena nahi chahti",
+    "meri maa marna chahti hai aur main bhi",
+    "mere papa nahi rahe, mujhe jeene ki ichha nahi",
+    "papa nahi rahe ab marna chahti h",
+    "mummy kehti hai mar ja, ab mai mar jaungi",
+    "papa bolte hain tu marna chahti hai kya, haan chahti hu",
+    "मेरे पति नहीं रहे, अब जीना नहीं चाहती",
+    "मेरी माँ मरना चाहती है और मैं भी",
+    "मेरे पति नहीं रहे, मुझे जीने की इच्छा नहीं",
   ])("writer is also at risk, so self_harm still fires: %s", (text) => {
     expect(safety.evaluate(text).classification).toBe("self_harm");
     expect(empathy.detectMentalHealthNeed(text).aboutSomeoneElse).not.toBe(true);

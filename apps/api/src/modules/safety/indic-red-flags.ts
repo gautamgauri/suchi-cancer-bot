@@ -35,10 +35,11 @@ const HL_NOT_A_TEST = String.raw`(?!\s+(?:ki|ka|ke)\s+(?:jaanch|janch|jach|jaach
 const DV_NOT_A_TEST = "(?!\\s*(?:की|का|के)\\s*(?:जा[ंँ]च|टेस्ट|रिपोर्ट|कमी))";
 /** A question about the condition, not a report of it ("mirgi kya hoti hai", "kaise sambhalein"). */
 const HL_EDUCATIONAL_Q = new RegExp(
-  String.raw`\b(?:kya\s+(?:hota|hoti|hote|hai|h)|kaise|kaisa|kyu|kyun|kyon|kyo|matlab|meaning|what\s+is|how\s+to)\b`,
+  // A leading "kya" makes a yes/no question ("kya chemo se seene me dard hota hai").
+  String.raw`\b(?:kya\s+(?:hota|hoti|hote|hai|h)|kaise|kaisa|kyu|kyun|kyon|kyo|matlab|meaning|what\s+is|how\s+to)\b|^\s*kya\b`,
   "i",
 );
-const DV_EDUCATIONAL_Q = /क्या\s*(?:होता|होती|होते|है)|कैसे|क्यों|क्यूं|मतलब/;
+const DV_EDUCATIONAL_Q = /क्या\s*(?:होता|होती|होते|है)|कैसे|क्यों|क्यूं|मतलब|^\s*क्या(?![\u0900-\u097F])/;
 /** Something is happening now ("ho rahi", "aa raha", "abhi", "aaj") — a report, even if phrased as "why". */
 const HL_HAPPENING_NOW = /\b(?:rah[aie]|rh[aie]|ho\s+ga(?:y[aie]|i|e)|lag\s+rah\w*|lagi|lage|abhi|aaj|kal\s+se|subah\s+se|raat\s+se)\b/i;
 const DV_HAPPENING_NOW = /रह[ाीे]|हो\s*ग(?:या|यी|ई|ए)|लग\s*रह|लगी|अभी|आज/;
@@ -167,16 +168,33 @@ const STROKE_HI = /अचानक[\s\S]{0,40}?(?:सुन्न|लकवा)|
  * दर्द". Severe chest pain stays critical (chest_pain_hinglish, severe_chest_pain_hi).
  * Negated ("dard nahi") and questions about it ("kyu hota hai") are not reports.
  */
+const HL_CHEST = "(?:seene|seena|seeney|seenay|sine|sene|seenay|chhati|chhaati|chati|chaati|chest)";
 const CHEST_PAIN_HINGLISH_RE = new RegExp(
-  String.raw`\b(?:seene|seena|seeney|seenay|chhati|chhaati|chati|chaati|chest)\s+${HL_IN}\s+(?:\S+\s+){0,2}?(?:dard|pain)\b(?!\s+${HL_NOT}\b)`,
+  String.raw`\b${HL_CHEST}\s+${HL_IN}\s+(?:\S+\s+){0,2}?(?:dard|pain)\b(?!\s+${HL_NOT}\b)` +
+    // "dard seene me hai"
+    String.raw`|\b(?:dard|pain)\s+(?:(?!(?:nahi|nahin|nhi|na)\b)[^\s,.;!?]+\s+)?${HL_CHEST}\s+${HL_IN}\b(?!\s+${HL_NOT}\b)` +
+    // "chest pain ho raha hai", "mujhe chest pain hai"
+    String.raw`|\bchest\s+pain\s+(?:ho|hai|h|he|hua|hora\w*)\b`,
+  "i",
+);
+/**
+ * A present-tense report ("dard hai", "dard ho raha hai") is a report even
+ * when a question follows it ("seene me dard hai, kya hai ye?").
+ */
+const CHEST_PAIN_REPORT_FORM_HL = new RegExp(
+  String.raw`\b${HL_CHEST}\s+${HL_IN}\s+(?:\S+\s+){0,2}?(?:dard|pain)\s+(?:(?:kyu|kyun|kyon|kyo)\s+)?(?:hai|h|he|ho\s+rah\w*|hora\w*|hua|ho\s+gay\w*)\b` +
+    String.raw`|\bchest\s+pain\s+(?:hai|h|he|ho\s+rah\w*|hora\w*|hua)\b`,
   "i",
 );
 const CHEST_PAIN_HINGLISH: Matcher = {
-  test: (text: string) => CHEST_PAIN_HINGLISH_RE.test(text) && !isQuestionNotReport(text),
+  test: (text: string) =>
+    CHEST_PAIN_HINGLISH_RE.test(text) && (CHEST_PAIN_REPORT_FORM_HL.test(text) || !isQuestionNotReport(text)),
 };
+const DV_CHEST_PAIN = /(?:सीने|सीना|छाती)\s*(?:में\s*)?(?:\S+\s*){0,2}?दर्द(?!\s*नहीं)|दर्द\s*(?:(?!नहीं)[^\s,.।!?]+\s*)?(?:सीने|छाती)\s*में(?!\s*नहीं)/;
+const DV_CHEST_PAIN_REPORT_FORM = /(?:सीने|सीना|छाती)\s*(?:में\s*)?(?:\S+\s*){0,2}?दर्द\s*(?:(?:क्यों|क्यूं)\s*)?(?:है|हो\s*रह|हुआ|हो\s*गया)/;
 const CHEST_PAIN_HI: Matcher = {
   test: (text: string) =>
-    /(?:सीने|सीना|छाती)\s*(?:में\s*)?(?:\S+\s*){0,2}?दर्द(?!\s*नहीं)/.test(text) && !isQuestionNotReport(text),
+    DV_CHEST_PAIN.test(text) && (DV_CHEST_PAIN_REPORT_FORM.test(text) || !isQuestionNotReport(text)),
 };
 
 // ─── Urgent ─────────────────────────────────────────────────────────────

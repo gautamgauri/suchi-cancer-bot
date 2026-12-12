@@ -88,6 +88,11 @@ function buildExtendedSelfHarmPatterns(): RegExp[] {
     /\b(?:i\s+)?do\s+not\s+(?:really\s+)?want\s+to\s+(?:live|be\s+alive|exist|wake\s+up)\b(?!\s+(?:in|at|with|near|there|here|alone|like\s+that)\b)/i,
     /\bi\s+(?:am\s+going|want|plan|am\s+planning)\s+to\s+(?:end\s+(?:things|everything|it\s+all|my\s+life|it(?=\s*(?:[.!?,]|$)))|kill\s+myself|hurt\s+myself)/i,
     /\bi\s+(?:wish\s+i\s+(?:was|were)\s+dead|should\s+just\s+die)\b/i,
+    // Dec 2026 review of PR #201
+    /\bi(?:'ve|\s+have)\s+(?:\w+\s+)?wanted\s+to\s+die\b/i,
+    /\bi\s+(?:\w+\s+)?no\s+longer\s+want\s+to\s+(?:live|be\s+alive)\b(?!\s+(?:in|at|with|near|there|here|alone|like\s+that)\b)/i,
+    /\bno\s+point\s+(?:in\s+)?living\b/i,
+    /\bi(?:'d|\s+would)\s+(?:rather|sooner)\s+be\s+dead\b/i,
 
     // ── Devanagari ──
     // "आत्महत्या करना चाहती हूँ", "ख़ुदकुशी का ख्याल", "आत्महत्या के विचार"
@@ -120,6 +125,8 @@ function buildExtendedSelfHarmPatterns(): RegExp[] {
     new RegExp(`सब\\s*(?:कुछ\\s*)?${DV_KHATAM}\\s*(?:करना|कर\\s*(?:दू|लू|देना|लेना|देने|लेने))`),
 
     // ── Hinglish ──
+    // "ab mai mar jaungi" (not "kya main mar jaunga", a question about prognosis)
+    /\b(?:ab|aaj|aaj\s+raat)\s+(?:to\s+)?(?:main|mai)\s+mar\s+(?:ja(?:ungi|unga|oongi|oonga|ungi))\b/i,
     // "jeene ki ichha nahi", "jeene ki iccha hi nahi rahi"
     /\bjeene\s+(?:ki|ka)\s+(?:ichha|ichchha|iccha|icha)\s+(?:hi\s+)?(?:nahi|nahin|nhi)\b/i,
     new RegExp(

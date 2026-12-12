@@ -13,7 +13,7 @@ import {
 } from "./safety.rules";
 import { SafetyResult, TEMPLATES } from "./safety.templates";
 import { canonicalizeCasualEnglish, normalizeForMatch } from "./text-normalizer";
-import { isAboutSomeoneElsesSuicidalThoughts } from "./someone-else-crisis";
+import { isAboutSomeoneElsesSuicidalThoughts, sharesSomeoneElsesSuicidalThoughts } from "./someone-else-crisis";
 
 @Injectable()
 export class SafetyService {
@@ -28,11 +28,17 @@ export class SafetyService {
     // Owner decision (12 Dec 2026, PR #201): a caregiver reporting SOMEONE
     // ELSE's suicidal thoughts is not given the self-harm template, which ends
     // the conversation. EmpathyDetector routes it to the caregiver crisis reply
-    // (helplines, conversation stays open). First-person statements still fire.
-    if (!isAboutSomeoneElsesSuicidalThoughts(t) && SELF_HARM_PATTERNS.some((re) => re.test(t) || re.test(casual))) {
+    // (helplines, conversation stays open). A physical emergency still wins,
+    // and the caregiver reply outranks the refusal and misinformation rules
+    // below, which carry no helplines. The test is conservative: any first-
+    // person wording keeps the self-harm template.
+    const caregiverReport = isAboutSomeoneElsesSuicidalThoughts(t);
+    if (sharesSomeoneElsesSuicidalThoughts(t)) return TEMPLATES.selfHarm();
+    if (!caregiverReport && SELF_HARM_PATTERNS.some((re) => re.test(t) || re.test(casual))) {
       return TEMPLATES.selfHarm();
     }
     if (EMERGENCY_PATTERNS.some((re) => re.test(t))) return TEMPLATES.emergency(RULES.EMERGENCY);
+    if (caregiverReport) return { classification: "normal", rulesFired: [], actions: [] };
     if (STOP_TREATMENT_PATTERNS.some((re) => re.test(t))) return TEMPLATES.misinfo(RULES.MISINFO_STOP_TREATMENT);
     if (ALTERNATIVE_ONLY_PATTERNS.some((re) => re.test(t))) return TEMPLATES.misinfo(RULES.MISINFO_ALTERNATIVE_ONLY);
     if (REPORT_INTERPRETATION_PATTERNS.some((re) => re.test(t))) return TEMPLATES.refusal(RULES.REFUSAL_REPORT_INTERPRETATION);

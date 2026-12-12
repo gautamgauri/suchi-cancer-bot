@@ -255,19 +255,35 @@ const WEAKNESS_WITH_SECOND_SIGNAL: Matcher = {
  * Critical emergency patterns — life-threatening, route to 108/112 immediately.
  * Each entry: [regex, human-readable label for logging]
  */
+/**
+ * Plain REPORTED chest pain in English. Critical: owner decision, 12 Dec 2026
+ * (PR #201). Every pattern carries a subject or a present-tense report, so a
+ * general question ("is chest pain a side effect of chemo?") does not match,
+ * while a report worded as a question ("why am I having chest pain?") does.
+ */
+const CHEST_PAIN_SUBJECT_EN =
+  "(?:i|i'm|im|i've|ive|am\\s+i|he|she|they|papa|mummy|mom|mum|dad|daddy|ma|maa|my\\s+\\w+(?:\\s+\\w+)?|(?:his|her)\\s+\\w+)";
 const CHEST_PAIN_REPORT_EN = [
-  /\b(?:i|i'm|im|i've|ive|he|she|they|my\s+\w+(?:\s+\w+)?)\b[^.?!]{0,30}?\b(?:have|has|having|got|getting|feel|feels|feeling|complain(?:s|ing)?\s+of)\b[^.?!]{0,15}?\bchest\s+pains?\b/i,
-  /\b(?:pain|tightness|pressure|heaviness)\s+in\s+(?:my|his|her|their)\s+chest\b/i,
+  new RegExp(
+    String.raw`\b${CHEST_PAIN_SUBJECT_EN}\b[^.?!]{0,30}?\b(?:have|has|having|got|getting|feel|feels|feeling|complain(?:s|ing)?\s+of)\b[^.?!]{0,15}?\bchest\s+pains?\b`,
+    "i",
+  ),
+  /^\s*(?:having|have|got|getting|feeling)\s+(?:\w+\s+)?chest\s+pains?\b/i,
+  /\b(?:pain|tightness|pressure|heaviness)\s+in\s+(?:(?:my|his|her|their|the)\s+)?chest\b/i,
+  /\b(?:my|his|her|their)\s+chest\s+(?:hurts|is\s+hurting|is\s+paining|pains|feels\s+tight|is\s+tight)\b/i,
   /\bchest\s+pains?\b[^.?!]{0,20}?\b(?:right\s+now|since|started|today|tonight|this\s+morning)\b/i,
 ];
-const CHEST_PAIN_NEGATED_EN = /\b(?:no|not|don'?t|doesn'?t|didn'?t|never|without|any)\b[^.?!]{0,20}?\bchest\s+pains?\b/i;
-const GENERAL_QUESTION_EN = /^\s*(?:what|why|how|when|is|are|can|could|does|do|should|will|which)\b/i;
-const HAPPENING_NOW_EN = /\b(?:right\s+now|now|today|tonight|since|started|this\s+morning)\b/i;
+/** Negation that sits right before "chest pain" ("no chest pain", "don't have any chest pain"). */
+const CHEST_PAIN_NEGATED_EN =
+  /\b(?:no|without)\s+(?:\w+\s+)?chest\s+pains?\b|\b(?:not|don'?t|doesn'?t|didn'?t|never|haven'?t|hasn'?t)\s+(?:\w+\s+){0,2}?chest\s+pains?\b/i;
+/** "Can chemo cause pain in my chest?": a general question, unless a subject reports having it. */
+const CHEST_PAIN_GENERAL_QUESTION_EN =
+  /^\s*(?:can|could|does|do|will|would|what|which|is|are|should)\b[^.?!]*\b(?:cause\w*|lead\s+to|side\s+effects?|common|normal|possible)\b/i;
 const REPORTED_CHEST_PAIN_EN: Matcher = {
   test: (text: string) =>
     CHEST_PAIN_REPORT_EN.some((re) => re.test(text)) &&
     !CHEST_PAIN_NEGATED_EN.test(text) &&
-    !(GENERAL_QUESTION_EN.test(text) && !HAPPENING_NOW_EN.test(text)),
+    !(CHEST_PAIN_GENERAL_QUESTION_EN.test(text) && !CHEST_PAIN_REPORT_EN[0].test(text)),
 };
 
 const CRITICAL_PATTERNS: Array<[Matcher, string]> = [
@@ -291,6 +307,7 @@ const CRITICAL_PATTERNS: Array<[Matcher, string]> = [
   // Negated ("no chest pain") and general questions ("is chest pain normal
   // after chemo?") are not reports.
   [REPORTED_CHEST_PAIN_EN, "reported_chest_pain_en"],
+  [/\bchest\s+pains?\b[^.?!]{0,25}?\b(?:sweat\w*|breathless\w*|jaw)\b/i, "cardiac_chest_pain_sweating_en"],
   [/\bheart\s+attack\b/i, "heart_attack_en"],
 
   // English — consciousness
