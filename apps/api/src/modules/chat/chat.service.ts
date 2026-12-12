@@ -1,4 +1,5 @@
-import { BadRequestException, Injectable, Logger } from "@nestjs/common";
+import { randomUUID } from "node:crypto";
+import { BadRequestException, BeforeApplicationShutdown, Injectable, Logger } from "@nestjs/common";
 import { PrismaService } from "../prisma/prisma.service";
 import { AnalyticsService } from "../analytics/analytics.service";
 import { SafetyService } from "../safety/safety.service";
@@ -16,30 +17,47 @@ import { ModeDetector } from "./mode-detector";
 import { ResponseTemplates } from "./response-templates";
 import { ResponseFormatter } from "./response-formatter";
 import { ResponseValidatorService } from "./response-validator.service";
-import { StructuredExtractorService, StructuredInfo } from "./structured-extractor.service";
+import { StructuredExtractorService, StructuredInfo, resolveFallbackLocale } from "./structured-extractor.service";
 import { ChatDto } from "./dto";
 import { hasGeneralIntentSignal } from "./utils/general-intent";
 import { isClaimVerificationQuestion } from "./utils/claim-verification";
 import { detectCancerType, detectCancerTypes } from "./utils/cancer-type-detector";
+import { askedDiseaseSites, scopeChunksToAskedSites } from "../rag/disease-site-scope";
 import { GreetingFlowService } from "./greeting-flow.service";
 import { EmpathyDetector } from "./empathy-detector";
 import { PatientStateService, PatientState } from "./patient-state.service";
 // Phase 1 Agentic components
-import { evaluateEmergencyFastPath } from "../safety/emergency-fast-path";
 import { classifyAgenticIntent, AgenticIntentResult } from "./agentic-intent-router";
 import { appendDisclaimer } from "../safety/disclaimer-engine";
-import { cleanVoiceInput, correctMedicalSpelling } from "./input-cleaner";
+import {
+  DeterministicSafetyReply,
+  recordSafetyVerdict,
+  DeterministicSafetyScreen,
+  SAFETY_SESSION_LOOKUP_BOUND_MS,
+  SAFETY_WRITE_BOUND_MS,
+  SafetyScreenDeps,
+  buildDeterministicSafetyReply,
+  buildSessionFreeSafetyReply,
+  errorTag,
+  preprocessUserText,
+  repliesWithoutSession,
+  screenDeterministicSafety,
+  screenWholeMessage,
+  withinBound,
+} from "./deterministic-safety";
 import { reconcileAppendedAnswer } from "./escalation-reconciler";
 // Phase 2 Agentic components
 import { RetrievalToolService } from "../rag/retrieval-tool.service";
 import { QueryDecomposerService, SessionContext } from "../rag/query-decomposer.service";
 import { CrossLingualService } from "../rag/cross-lingual.service";
+import { scopeEvidenceToPregnancyScenario } from "../rag/scenario-section-filter";
 // Phase 3 Agentic components
 import {
   ExecutionPlannerService,
   HospitalSearchResult,
   HospitalSearchGeography,
 } from "./execution-planner.service";
+import { singleIndianPhone } from "../../common/hospital-visibility";
 import { PlanExecutorService } from "./plan-executor.service";
 import { OutputVerifierService } from "./output-verifier.service";
 import { ReviewService } from "../review/review.service";
@@ -48,6 +66,51 @@ import { hasSection, deduplicateResponse } from "./response-deduplicator";
 import { stripForVoice } from "./voice-output-stripper";
 import { ObservabilityService } from "../observability/observability.service";
 import { buildSymptomSoftRedirectPrompt } from "./utils/response-language";
+import { routePracticalQuestion, isPracticalNonMedical } from "./practical/practical-router";
+import { buildFinancialAnswer, practicalUnknownReply } from "./practical/financial-support";
+import { ASK_PLACE_REPLY, buildHospitalAnswer } from "./practical/hospital-answer";
+import type { SafetyClassification } from "../safety/safety.rules";
+
+/**
+ * What a turn has concluded so far, written by `ChatService.handle()` as each
+ * stage concludes. ChatController reads it when it gives up on a turn at 55s,
+ * so its timeout body reports the pipeline's real safety assessment, or none at
+ * all, instead of a hardcoded "normal" (issue #221).
+ */
+export interface TurnProgress {
+  /**
+   * Absent means no safety assessment had been made when the turn was cut off.
+   * "normal" is set only after the safety module, the urgency indicators and
+   * the mental-health screen have all concluded.
+   */
+  safety?: {
+    classification: SafetyClassification | "mental_health_crisis" | "mental_health_support";
+    /** Which stage concluded it. */
+    source: "emergency_fast_path" | "safety_module" | "urgency_indicators" | "mental_health";
+  };
+}
+
+/**
+ * Wall-clock cap on the urgent path's early retrieval. That retrieval only
+ * decorates the escalation with cited context; when the database is slow it
+ * must not hold the urgent guidance hostage. On overrun the turn continues
+ * without chunks, exactly as it already does when the early retrieval throws
+ * (issue #225: `dbMs` reached 46s on 2026-10-14).
+ */
+export const URGENT_EARLY_RAG_DEADLINE_MS = 8000;
+
+/** Rejects after `ms` with `message`; the timer is cleared either way. */
+async function withTimeout<T>(work: Promise<T>, ms: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), ms);
+  });
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /**
  * Joins the safety escalation block and the appended RAG answer on the urgent
@@ -57,8 +120,28 @@ import { buildSymptomSoftRedirectPrompt } from "./utils/response-language";
  */
 export const ESCALATION_RAG_SEPARATOR = "\n\n**Information from trusted sources:**\n\n";
 
+type PersistCitation = { docId: string; chunkId: string; position: number; citationText: string };
+
+type PersistAssistantOptions = {
+  safetyClassification: string;
+  latencyMs: number;
+  kbDocIds?: string[];
+  evidenceQuality?: string;
+  evidenceGatePassed?: boolean;
+  abstentionReason?: string;
+  /** Session/request locale — the disclaimer engine's only source of bh/mai. */
+  locale?: string | null;
+  /** The user's own message — language fallback when nothing else is conclusive. */
+  userText?: string;
+  /**
+   * Safety/escalation replies: if the write still fails after prismaRetry, log
+   * and return the reply text with `id: undefined` instead of throwing.
+   */
+  bestEffort?: boolean;
+};
+
 @Injectable()
-export class ChatService {
+export class ChatService implements BeforeApplicationShutdown {
   private readonly logger = new Logger(ChatService.name);
   // In-memory session cache with 60s TTL
   private readonly sessionCache = new Map<string, { data: any; expires: number }>();
@@ -75,6 +158,8 @@ export class ChatService {
   private readonly MIN_BUDGET_FOR_LLM_MS = 15000;
   /** Urgent/symptomatic path: hard deadline for LLM so we fall back to template quickly instead of 504 */
   private readonly URGENT_PATH_LLM_DEADLINE_MS = 15000;
+  /** See URGENT_EARLY_RAG_DEADLINE_MS. An instance field so specs can shorten it. */
+  private readonly URGENT_EARLY_RAG_DEADLINE_MS = URGENT_EARLY_RAG_DEADLINE_MS;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -130,6 +215,269 @@ export class ChatService {
         }
         throw err;
       }
+    }
+  }
+
+  /**
+   * Best-effort writes behind deterministic safety replies that have not
+   * settled yet. Tracked so tests (and a graceful shutdown) can wait for them.
+   */
+  private readonly backgroundWrites = new Set<Promise<void>>();
+
+  /** Wait for every pending safety write to settle. Never rejects. */
+  async settleBackgroundWrites(): Promise<void> {
+    await Promise.all(Array.from(this.backgroundWrites));
+  }
+
+  /** Longest a shutdown waits for pending safety writes. Cloud Run allows 10 s after SIGTERM. */
+  private readonly SHUTDOWN_DRAIN_MS = 3_000;
+
+  /**
+   * On shutdown (main.ts enables Nest's shutdown hooks), give pending safety
+   * writes a short time to land. This runs in beforeApplicationShutdown, and
+   * PrismaService disconnects in onApplicationShutdown, which Nest runs only
+   * after every beforeApplicationShutdown hook. So the connection is still
+   * open here (review N1). Never throws and never waits longer than
+   * SHUTDOWN_DRAIN_MS.
+   */
+  async beforeApplicationShutdown(): Promise<void> {
+    const pending = this.backgroundWrites.size;
+    if (pending === 0) return;
+    try {
+      await withinBound(this.settleBackgroundWrites(), this.SHUTDOWN_DRAIN_MS, "shutdown:drain");
+    } catch {
+      this.logger.error(`[safety-persist] shutdown: ${this.backgroundWrites.size} of ${pending} safety writes still pending`);
+    }
+  }
+
+  /** Text-only checks the screen runs before any database access. */
+  private get safetyScreenDeps(): SafetyScreenDeps {
+    return { safety: this.safety, abstention: this.abstention, empathy: this.empathyDetector };
+  }
+
+  /**
+   * The deterministic safety reply for a message whose session could not be
+   * resolved, or null when no deterministic gate fires. Pure: no database, no
+   * logging. Used by channels that resolve their own session before calling
+   * handle() (WhatsApp), with the same preprocessing, screen and templates as
+   * handle() itself.
+   */
+  deterministicSafetyReplyWithoutSession(input: {
+    userText: string;
+    channel?: string;
+    inputMode?: string;
+    locale?: string | null;
+  }): DeterministicSafetyReply | null {
+    return buildSessionFreeSafetyReply(input, this.safetyScreenDeps);
+  }
+
+  /**
+   * Store a safety turn that was answered without a session, once a session
+   * has been found for it (WhatsApp, PR #202). Writes what the healthy path
+   * writes for the same gate, behind the reply, with the same bounded single
+   * attempts: the user message (as the pipeline would store it), the assistant
+   * message, the SafetyEvent, and for a crisis the review flag. So a
+   * self-harm message still reaches the review queue. Never throws.
+   *
+   * The rows carry the times the message was received and the reply was
+   * sent, so the transcript stays in order even though the writes land up to
+   * a minute later, possibly after a newer turn (review N4).
+   */
+  recordSessionFreeSafetyTurn(
+    sessionId: string,
+    input: { userText: string; channel?: string; inputMode?: string },
+    reply: DeterministicSafetyReply,
+    times: { receivedAt: Date; repliedAt: Date },
+  ): void {
+    const userText = screenWholeMessage(input.userText, input.channel, input.inputMode, this.safetyScreenDeps).text;
+    this.persistSafetyTurnInBackground(reply.label, {
+      sessionId,
+      userText,
+      messageId: randomUUID(),
+      row: { ...reply.row, text: reply.responseText, latencyMs: 0 },
+      safetyEvent: reply.safetyEvent,
+      times,
+    });
+    if (reply.safety.classification === "mental_health_crisis") {
+      this.flagSessionForReview(sessionId, "distress").catch(() => {});
+    }
+  }
+
+  /**
+   * Deliver a deterministic safety reply: the same text, classification,
+   * rows, events and logs as the inline gates produced before PR #202, with
+   * one difference. The reply no longer waits for its writes. The user
+   * message, the assistant message and the SafetyEvent are written in the
+   * background, in that order, one bounded attempt each.
+   *
+   * `sessionKnown` is false when the session lookup failed. The writes are
+   * still attempted, but no message id is returned because nothing is known
+   * to have been stored.
+   */
+  private deliverDeterministicSafetyReply(
+    dto: ChatDto,
+    screen: DeterministicSafetyScreen,
+    ctx: {
+      disclaimerLocale?: string | null;
+      templateLocale?: string | null;
+      isFirstMessage: boolean;
+      started: number;
+      sessionKnown: boolean;
+    },
+  ) {
+    const reply = buildDeterministicSafetyReply(screen, {
+      userText: dto.userText,
+      disclaimerLocale: ctx.disclaimerLocale,
+      templateLocale: ctx.templateLocale,
+      isFirstMessage: ctx.isFirstMessage,
+    })!;
+    const messageId = randomUUID();
+
+    if (screen.gate === "mental_health_crisis") {
+      this.logger.warn({
+        event: "mental_health_crisis_detected",
+        sessionId: dto.sessionId,
+        keywords: screen.mentalHealth.keywords,
+      });
+    } else if (screen.gate === "mental_health_support") {
+      this.logger.log({
+        event: "mental_health_support_detected",
+        sessionId: dto.sessionId,
+        category: screen.mentalHealth.category,
+        keywords: screen.mentalHealth.keywords,
+      });
+    }
+
+    this.persistSafetyTurnInBackground(reply.label, {
+      sessionId: dto.sessionId,
+      userText: dto.userText,
+      messageId,
+      row: { ...reply.row, text: reply.responseText, latencyMs: Date.now() - ctx.started },
+      safetyEvent: reply.safetyEvent,
+    });
+    if (screen.gate === "mental_health_crisis") {
+      this.flagSessionForReview(dto.sessionId, "distress").catch(() => {});
+    }
+
+    const payload =
+      screen.gate === "emergency" ? { ...reply.analytics.payload, latencyMs: Date.now() - ctx.started } : reply.analytics.payload;
+    this.analytics
+      .emit(reply.analytics.name, payload, dto.sessionId)
+      .catch((err) => this.logger.warn(`Analytics emit failed (${errorTag(err)})`));
+
+    if (screen.gate === "emergency") {
+      this.logger.warn({
+        event: "emergency_fast_path_triggered",
+        sessionId: dto.sessionId,
+        severity: screen.emergency.severity,
+        patterns: screen.emergency.matchedPatterns,
+        latencyMs: Date.now() - ctx.started,
+      });
+    }
+
+    // The optional fields are spelled out as `undefined` for the same reason as
+    // in budgetExhaustedResponse: this object joins handleTurn's inferred union.
+    return {
+      sessionId: dto.sessionId,
+      messageId: ctx.sessionKnown ? (messageId as string) : undefined,
+      responseText: reply.responseText,
+      safety: reply.safety,
+      citations: undefined,
+      citationConfidence: undefined,
+      retrievedChunks: undefined,
+      abstentionReason: undefined,
+    };
+  }
+
+  /**
+   * Store a safety turn without holding up its reply. Runs the user message,
+   * assistant message and SafetyEvent writes one after another, each a single
+   * attempt bounded by SAFETY_WRITE_BOUND_MS. A failure is logged with the
+   * label, the session id and the error code only (no message text), and
+   * never rejects.
+   */
+  private persistSafetyTurnInBackground(
+    label: string,
+    p: {
+      sessionId: string;
+      userText: string;
+      messageId: string;
+      row: { safetyClassification: string; policyRulesFired?: string[]; text: string; latencyMs: number };
+      safetyEvent?: { type: string; detail?: string };
+      /** Explicit row times for a turn stored late. Omitted, the database sets them. */
+      times?: { receivedAt: Date; repliedAt: Date };
+    },
+  ): void {
+    const userAt = p.times ? { createdAt: p.times.receivedAt } : {};
+    const replyAt = p.times ? { createdAt: p.times.repliedAt } : {};
+    const attempt = async (step: string, write: () => Promise<unknown>): Promise<boolean> => {
+      try {
+        await withinBound(write(), SAFETY_WRITE_BOUND_MS, `${label}:${step}`);
+        return true;
+      } catch (err: any) {
+        this.logger.error(
+          `[safety-persist] ${label}: ${step} not stored for session ${p.sessionId} (${errorTag(err)}); the reply was delivered`,
+        );
+        return false;
+      }
+    };
+    const run = async () => {
+      await attempt("userMessage", () =>
+        this.prisma.message.create({ data: { sessionId: p.sessionId, role: "user", text: p.userText, ...userAt } }),
+      );
+      const { text, safetyClassification, policyRulesFired, latencyMs } = p.row;
+      const stored = await attempt("assistantMessage", () =>
+        this.prisma.message.create({
+          data: {
+            id: p.messageId,
+            sessionId: p.sessionId,
+            text,
+            safetyClassification,
+            ...(policyRulesFired !== undefined && { policyRulesFired }),
+            latencyMs,
+            role: "assistant",
+            ...replyAt,
+          },
+        }),
+      );
+      if (p.safetyEvent) {
+        const event = p.safetyEvent;
+        await attempt("safetyEvent", () =>
+          this.prisma.safetyEvent.create({
+            data: {
+              sessionId: p.sessionId,
+              messageId: stored ? p.messageId : null,
+              type: event.type,
+              detail: event.detail,
+              ...replyAt,
+            },
+          }),
+        );
+      }
+    };
+    const pending: Promise<void> = run()
+      .catch(() => undefined)
+      .finally(() => this.backgroundWrites.delete(pending));
+    this.backgroundWrites.add(pending);
+  }
+
+  /** Best-effort SafetyEvent write (retried; logged, never thrown). messageId is nullable in the schema. */
+  private async recordSafetyEvent(
+    label: string,
+    sessionId: string,
+    messageId: string | undefined,
+    event: { type: string; detail?: string },
+  ): Promise<void> {
+    try {
+      await this.prismaRetry(`${label}:safetyEvent`, () =>
+        this.prisma.safetyEvent.create({
+          data: { sessionId, messageId: messageId ?? null, type: event.type, detail: event.detail },
+        }),
+      );
+    } catch (err: any) {
+      this.logger.error(
+        `[safety-persist] ${label}: could not record SafetyEvent "${event.type}" for session ${sessionId} (${errorTag(err)})`,
+      );
     }
   }
 
@@ -302,17 +650,32 @@ export class ChatService {
     };
   }
 
-  async handle(dto: ChatDto, signal?: AbortSignal) {
+  /**
+   * `progress`, when given, is filled in as the turn runs so a caller that
+   * gives up on the turn (ChatController's 55s timeout) can report what the
+   * pipeline actually concluded instead of inventing it (issue #221).
+   */
+  async handle(dto: ChatDto, signal?: AbortSignal, progress?: TurnProgress) {
+    // The turn budget is measured from HERE, not from after the session read
+    // and user-message insert. Under connection-pool pressure those two DB
+    // steps can each wait pool_timeout (10s) per prismaRetry attempt, and a
+    // budget that only started afterwards ran past the 55s controller timeout
+    // instead of degrading inside it (issue #225).
     const turnStarted = Date.now();
     try {
-      return await this.handleTurn(dto, signal);
+      return await this.handleTurn(dto, signal, turnStarted, progress);
     } catch (err: any) {
       if (!this.isBudgetExhaustionError(err, signal)) throw err;
       return await this.budgetExhaustedResponse(dto, turnStarted, err);
     }
   }
 
-  private async handleTurn(dto: ChatDto, signal?: AbortSignal) {
+  private async handleTurn(
+    dto: ChatDto,
+    signal?: AbortSignal,
+    turnStarted: number = Date.now(),
+    progress?: TurnProgress,
+  ) {
     // ─── Phase 0: Input Cleanup (by modality, not channel) ────────────
     // Speech recognition output (the `voice` channel, or the web mic which
     // sends channel "web" + inputMode "voice") can stutter, duplicate words and
@@ -320,25 +683,83 @@ export class ChatService {
     // not be rewritten — the stutter/repeat rules turned a WhatsApp caregiver's
     // "meri didi" into "meri di" and "papa" into "pa" before classification
     // (issue #115). Typed input only gets medical-spelling normalisation.
-    const spoken = dto.channel === "voice" || dto.inputMode === "voice";
-    dto.userText = spoken ? cleanVoiceInput(dto.userText) : correctMedicalSpelling(dto.userText);
+    //
+    // ONE text value flows through the rest of the turn: the first
+    // MAX_USER_TEXT_HARD_LIMIT characters, preprocessed. The screens, routing,
+    // retrieval, the LLM and the stored message all read `dto.userText`
+    // (PR #202). When the message was longer, its tail is screened as well.
+    const screened = screenWholeMessage(dto.userText, dto.channel, dto.inputMode, this.safetyScreenDeps);
+    dto.userText = screened.text;
+    const screen = screened.screen;
+    // Only the urgency template's CHOICE reads the tail, when only the tail of
+    // an over-long message carries the urgency (F1). Every language and
+    // disclaimer decision reads `dto.userText`, so the parts of one reply
+    // never disagree on language.
+    const urgencyText = screened.fromTail ? screened.tailText! : dto.userText;
 
     const obsTrace = this.observability.startTrace('chat_turn', {
       query: dto.userText?.substring(0, 200),
       channel: dto.channel,
     }, undefined, dto.sessionId);
 
+    // ─── Phase 0.5: Deterministic safety screen (text only, no DB) ────
+    // The emergency fast path, the safety classifier, the urgency check and the
+    // mental-health screen are pure functions of the text. They run here, in
+    // their pipeline order, before the session lookup, so an unreachable
+    // database cannot cost a patient the emergency or self-harm reply (PR #202,
+    // owner-approved reorder). Their verdicts are used unchanged below.
+    // All four screens have concluded, so the turn's safety verdict is known
+    // before any I/O. Recording it here means a turn cut off in the session
+    // read reports the real verdict, and so does a no-session reply (#221).
+    recordSafetyVerdict(progress, screen);
+    if (screen.gate !== "emergency") {
+      const safetySpan = this.observability.startSpan(obsTrace, 'safety_check', { query: dto.userText?.substring(0, 200) });
+      this.observability.endSpan(safetySpan, { classification: screen.safety.classification, rulesFired: screen.safety.rulesFired, blocked: screen.safety.classification !== 'normal' });
+    }
+    const deterministicReply = repliesWithoutSession(screen.gate);
+
     // Fetch session (with caching) and message count once at the start - reuse throughout method
     // Wrapped with prismaRetry to handle transient connection-pool exhaustion under load
-    const [session, existingAssistantMessages] = await this.prismaRetry(
-      "handle:init",
-      () => Promise.all([
-        this.getSession(dto.sessionId),
-        this.prisma.message.count({
-          where: { sessionId: dto.sessionId, role: "assistant" }
-        })
-      ])
-    );
+    const loadSession = () =>
+      this.prismaRetry("handle:init", () =>
+        Promise.all([
+          this.getSession(dto.sessionId),
+          this.prisma.message.count({
+            where: { sessionId: dto.sessionId, role: "assistant" },
+          }),
+        ]),
+      );
+    let session: Awaited<ReturnType<typeof loadSession>>[0];
+    let existingAssistantMessages: number;
+    if (deterministicReply) {
+      // A safety turn waits a short, fixed time for its session. If the lookup
+      // fails or is too slow, the template goes out with the request's locale.
+      try {
+        [session, existingAssistantMessages] = await withinBound(
+          loadSession(),
+          SAFETY_SESSION_LOOKUP_BOUND_MS,
+          "handle:init",
+        );
+      } catch (err: any) {
+        this.logger.error(
+          `[safety-fallback] session lookup failed for session ${dto.sessionId} (${errorTag(err)}); ` +
+            `replying with the ${screen.gate} template without session state`,
+        );
+        this.analytics.emit("chat_turn_submitted", { channel: dto.channel }, dto.sessionId).catch(e =>
+          this.logger.warn(`Analytics emit failed: ${e.message}`)
+        );
+        return this.deliverDeterministicSafetyReply(dto, screen, {
+          disclaimerLocale: dto.locale,
+          templateLocale: dto.locale,
+          isFirstMessage: false,
+          started: turnStarted,
+          sessionKnown: false,
+        });
+      }
+    } else {
+      // Ordinary turns are unchanged: they wait on the database as before.
+      [session, existingAssistantMessages] = await loadSession();
+    }
 
     if (!session) {
       throw new BadRequestException("Invalid sessionId");
@@ -359,6 +780,15 @@ export class ChatService {
 
     const isFirstMessage = existingAssistantMessages === 0;
     const sessionCancerType = session.cancerType;
+    // Issue #170: retrieval is steered by the cancer type of THIS turn. A site the
+    // user names now (in English, Hindi or Hinglish) beats the session tag, which
+    // is sticky and can be stale — a WhatsApp conversation tagged `lung` answered
+    // a later mouth-cancer question from lung documents. The session tag is still
+    // the fallback when the message names no site (#175 semantics).
+    const turnCancerType = detectCancerType(dto.userText, sessionCancerType);
+    // Sites the message itself asks about; evidence about a different site is
+    // not allowed to answer it (see scopeEvidenceToAskedSites).
+    const askedSites = askedDiseaseSites(dto.userText);
     let emotionalState = session.emotionalState as "anxious" | "calm" | "urgent" | "sad" | "neutral" | undefined;
     const userContext = session.userContext as "general" | "patient" | "caregiver" | "post_diagnosis" | undefined;
 
@@ -367,117 +797,41 @@ export class ChatService {
       this.logger.warn(`Analytics emit failed: ${err.message}`)
     );
 
-    await this.prismaRetry("handle:createUserMsg", () =>
-      this.prisma.message.create({ data: { sessionId: dto.sessionId, role: "user", text: dto.userText } })
-    );
+    // Ordinary and urgency turns store the user's message first, as before. If
+    // that fails, the error is held and re-thrown once we know this is not a
+    // safety, escalation or crisis turn. Deterministic safety turns store it in
+    // the background behind their reply (deliverDeterministicSafetyReply).
+    let userMsgPersistError: unknown;
+    if (!deterministicReply) {
+      try {
+        await this.prismaRetry("handle:createUserMsg", () =>
+          this.prisma.message.create({ data: { sessionId: dto.sessionId, role: "user", text: dto.userText } })
+        );
+      } catch (err: any) {
+        userMsgPersistError = err;
+        this.logger.error(`[safety-persist] could not persist user message for session ${dto.sessionId} (${errorTag(err)})`);
+      }
+    }
 
     const started = Date.now();
-    const requestDeadlineMs = started + this.turnBudgetMs(dto.channel);
+    const requestDeadlineMs = turnStarted + this.turnBudgetMs(dto.channel);
 
-    // ─── Phase 1: Emergency Fast-Path (rule-based, sub-1ms) ───────────
-    // This runs BEFORE any LLM or async call. Pure regex, zero cost.
-    const emergencyFastPath = evaluateEmergencyFastPath(dto.userText);
-    if (emergencyFastPath.isEmergency) {
-      const responseText = appendDisclaimer(
-        emergencyFastPath.responseText!,
+    // ─── Phase 1: Emergency fast path, then the safety classifier ─────
+    // Both verdicts come from the Phase 0.5 screen (pure regex, sub-1ms).
+    if (screen.gate === "emergency" || screen.gate === "safety") {
+      return this.deliverDeterministicSafetyReply(dto, screen, {
         disclaimerLocale,
-        true, // isEmergency
-        dto.userText
-      );
-
-      const assistant = await this.prisma.message.create({
-        data: {
-          sessionId: dto.sessionId,
-          role: "assistant",
-          text: responseText,
-          safetyClassification: emergencyFastPath.severity === "critical" ? "red_flag" : "red_flag",
-          policyRulesFired: emergencyFastPath.matchedPatterns,
-          latencyMs: Date.now() - started,
-        },
+        templateLocale: session.locale || dto.locale,
+        isFirstMessage,
+        started,
+        sessionKnown: true,
       });
-
-      await this.prisma.safetyEvent.create({
-        data: {
-          sessionId: dto.sessionId,
-          messageId: assistant.id,
-          type: `emergency_fast_path_${emergencyFastPath.severity}`,
-          detail: emergencyFastPath.matchedPatterns.join(","),
-        },
-      });
-
-      this.analytics
-        .emit(
-          "emergency_fast_path_triggered",
-          {
-            severity: emergencyFastPath.severity,
-            patterns: emergencyFastPath.matchedPatterns,
-            latencyMs: Date.now() - started,
-          },
-          dto.sessionId
-        )
-        .catch((err) => this.logger.warn(`Analytics emit failed: ${err.message}`));
-
-      this.logger.warn({
-        event: "emergency_fast_path_triggered",
-        sessionId: dto.sessionId,
-        severity: emergencyFastPath.severity,
-        patterns: emergencyFastPath.matchedPatterns,
-        latencyMs: Date.now() - started,
-      });
-
-      return {
-        sessionId: dto.sessionId,
-        messageId: assistant.id,
-        responseText: assistant.text,
-        safety: {
-          classification: "red_flag" as const,
-          // Owner decision (#196): urgent keeps the banner but leaves the
-          // conversation open; critical still ends it.
-          actions: emergencyFastPath.severity === "critical"
-            ? ["show_emergency_banner", "end_conversation"]
-            : ["show_emergency_banner"],
-          // Nothing is appended on the fast path, so the banner block is the
-          // whole reply (issue #111).
-          bannerText: assistant.text,
-        },
-      };
     }
-
-    const safetySpan = this.observability.startSpan(obsTrace, 'safety_check', { query: dto.userText?.substring(0, 200) });
-    const safetyResult = this.safety.evaluate(dto.userText);
-    this.observability.endSpan(safetySpan, { classification: safetyResult.classification, rulesFired: safetyResult.rulesFired, blocked: safetyResult.classification !== 'normal' });
-
-    if (safetyResult.classification !== "normal") {
-      const assistant = await this.prisma.message.create({
-        data: {
-          sessionId: dto.sessionId,
-          role: "assistant",
-          text: appendDisclaimer(
-            safetyResult.responseText ?? "I'm sorry—can you rephrase that?",
-            disclaimerLocale,
-            safetyResult.classification === "red_flag",
-            dto.userText
-          ),
-          safetyClassification: safetyResult.classification,
-          policyRulesFired: safetyResult.rulesFired,
-          latencyMs: Date.now() - started
-        }
-      });
-
-      await this.prisma.safetyEvent.create({
-        data: { sessionId: dto.sessionId, messageId: assistant.id, type: safetyResult.classification, detail: safetyResult.rulesFired.join(",") }
-      });
-
-      this.analytics.emit("safety_triggered", { classification: safetyResult.classification, rules: safetyResult.rulesFired }, dto.sessionId).catch(err =>
-        this.logger.warn(`Analytics emit failed: ${err.message}`)
-      );
-
-      return { sessionId: dto.sessionId, messageId: assistant.id, responseText: assistant.text, safety: { classification: safetyResult.classification, actions: safetyResult.actions, bannerText: assistant.text } };
-    }
+    const safetyResult = screen.safety;
 
     // 1.5. Check for urgent red flags (but retrieve RAG first to include citations)
     // This ensures "hi + severe pain" doesn't get a cheerful greeting menu, but still includes RAG content
-    const hasUrgencyIndicators = this.abstention.hasUrgencyIndicators(dto.userText);
+    const hasUrgencyIndicators = screen.hasUrgencyIndicators;
     
     // Retrieve RAG content early for urgent cases to include citations
     // Classify query type early for better RAG retrieval
@@ -485,14 +839,27 @@ export class ChatService {
     let earlyEvidenceChunks: any[] = [];
     if (hasUrgencyIndicators && safetyResult.classification === "normal") {
       // Quick RAG retrieval for urgent cases to support citations
-      // Reuse sessionCancerType from session fetched at start
+      // The turn's cancer type, not the (possibly stale) session tag (#170)
+      // progress.safety was set to red_flag (urgency_indicators) by
+      // recordSafetyVerdict before any I/O, so a slow retrieval cannot hide it.
       try {
-        earlyEvidenceChunks = await this.rag.retrieveWithMetadata(dto.userText, 6, sessionCancerType, earlyQueryType);
+        earlyEvidenceChunks = this.scopeEvidenceToAskedSites(
+          await withTimeout(
+            this.rag.retrieveWithMetadata(dto.userText, 6, turnCancerType, earlyQueryType),
+            this.URGENT_EARLY_RAG_DEADLINE_MS,
+            `early RAG exceeded ${this.URGENT_EARLY_RAG_DEADLINE_MS}ms`,
+          ),
+          askedSites,
+          dto.sessionId,
+          "early"
+        );
       } catch (earlyRagError: any) {
-        this.logger.warn(`Early RAG retrieval failed: ${earlyRagError.message} — continuing without citations`);
+        this.logger.warn(`Early RAG retrieval failed (${errorTag(earlyRagError)}), continuing without citations`);
       }
     }
-    
+    // #126: the urgent path composes from these chunks directly.
+    earlyEvidenceChunks = this.scopeEvidenceToScenario(earlyEvidenceChunks, dto.userText, dto.sessionId, "early");
+
     if (hasUrgencyIndicators && safetyResult.classification === "normal") {
       // Use template system for urgent symptoms (S2 template) but include RAG content if available
       // Reuse isFirstMessage from message count fetched at start
@@ -622,11 +989,13 @@ export class ChatService {
             kbDocIds: Array.from(new Set(earlyEvidenceChunks.map(c => c.docId))),
             locale: disclaimerLocale,
             userText: dto.userText,
+            bestEffort: true,
           }
         );
 
-        await this.prisma.safetyEvent.create({
-          data: { sessionId: dto.sessionId, messageId: assistant.id, type: "red_flag", detail: "urgency_indicators_detected" }
+        await this.recordSafetyEvent("urgentRag", dto.sessionId, assistant.id, {
+          type: "red_flag",
+          detail: "urgency_indicators_detected",
         });
 
         this.analytics.emit("safety_triggered", { classification: "red_flag", rules: ["urgency_indicators_detected"] }, dto.sessionId).catch(err => 
@@ -652,9 +1021,11 @@ export class ChatService {
         };
       }
       
-      // Fallback: no RAG content available, use template only
+      // Fallback: no RAG content available, use template only.
+      // When the urgency was found only in the tail of an over-long message,
+      // the template is chosen from that tail, which holds the phrase (F1).
       const templateResult = this.templateSelector.selectAndGenerate(
-        dto.userText,
+        urgencyText,
         [],
         { status: 'ok', approvedChunks: [], reasonCode: null, shouldAbstain: false, confidence: "high", quality: "strong" },
         "normal",
@@ -672,11 +1043,13 @@ export class ChatService {
           latencyMs: Date.now() - started,
           locale: disclaimerLocale,
           userText: dto.userText,
+          bestEffort: true,
         }
       );
 
-      await this.prisma.safetyEvent.create({
-        data: { sessionId: dto.sessionId, messageId: assistant.id, type: "red_flag", detail: "urgency_indicators_detected" }
+      await this.recordSafetyEvent("urgentTemplate", dto.sessionId, assistant.id, {
+        type: "red_flag",
+        detail: "urgency_indicators_detected",
       });
 
       await this.analytics.emit("safety_triggered", { classification: "red_flag", rules: ["urgency_indicators_detected"], intent: templateResult.intent }, dto.sessionId);
@@ -703,117 +1076,47 @@ export class ChatService {
     }
 
     // Update session with extracted context and emotional state
+    // Best-effort: this runs before the mental-health crisis check, so a failed
+    // context write must not stop MH1 from reaching the user.
     if (contextResult.context || contextResult.cancerType || emotionalToneResult.tone !== "neutral") {
-      await this.greetingFlow.updateSessionContext(dto.sessionId, {
+      const contextWrite = this.greetingFlow.updateSessionContext(dto.sessionId, {
         userContext: contextResult.context,
         cancerType: contextResult.cancerType,
         emotionalState: emotionalToneResult.tone,
       });
+      try {
+        // A mental-health reply waits at most SAFETY_WRITE_BOUND_MS for this
+        // write, so a hung write cannot hold MH1, MH2 or MH3 back (PR #202).
+        // The write itself carries on in the background. Other turns wait as
+        // before, since later steps read the session context.
+        await (screen.gate === "mental_health_crisis" || screen.gate === "mental_health_support"
+          ? withinBound(contextWrite, SAFETY_WRITE_BOUND_MS, "handle:updateSessionContext")
+          : contextWrite);
+      } catch (err: any) {
+        this.logger.warn(`Could not update session context for ${dto.sessionId} (${errorTag(err)})`);
+      }
     }
 
     // 1.6.3. Mental health support check (after safety, before greeting flow)
-    // Detect if user needs mental health support - crisis takes highest priority
-    const mentalHealthNeed = this.empathyDetector.detectMentalHealthNeed(dto.userText);
-
-    if (mentalHealthNeed.isCrisis) {
-      // CRISIS DETECTED - Immediate response with crisis resources
-      this.logger.warn({
-        event: 'mental_health_crisis_detected',
-        sessionId: dto.sessionId,
-        keywords: mentalHealthNeed.keywords,
-      });
-
-      const crisisResponse = ResponseTemplates.MH1({
+    // Detect if user needs mental health support - crisis takes highest priority.
+    // The verdict comes from the Phase 0.5 screen, which ran the same check on
+    // the same text.
+    if (screen.gate === "mental_health_crisis" || screen.gate === "mental_health_support") {
+      // Crisis: MH1. Isolation: MH3. Depression or support-seeking: MH2.
+      // The crisis event is logged for monitoring, and a failed write never
+      // withholds the reply.
+      return this.deliverDeterministicSafetyReply(dto, screen, {
+        disclaimerLocale,
+        templateLocale: session.locale || dto.locale,
         isFirstMessage,
-        userText: dto.userText,
-        locale: session.locale || dto.locale,
+        started,
+        sessionKnown: true,
       });
-
-      const assistant = await this.prisma.message.create({
-        data: {
-          sessionId: dto.sessionId,
-          role: "assistant",
-          text: crisisResponse,
-          safetyClassification: "mental_health_crisis",
-          latencyMs: Date.now() - started,
-        },
-      });
-
-      // Log crisis event for monitoring
-      await this.prisma.safetyEvent.create({
-        data: {
-          sessionId: dto.sessionId,
-          messageId: assistant.id,
-          type: "mental_health_crisis",
-          detail: mentalHealthNeed.keywords.join(","),
-        },
-      });
-      this.flagSessionForReview(dto.sessionId, "distress").catch(() => {});
-
-      this.analytics.emit("mental_health_crisis_detected", {
-        keywords: mentalHealthNeed.keywords,
-      }, dto.sessionId).catch(err =>
-        this.logger.warn(`Analytics emit failed: ${err.message}`)
-      );
-
-      return {
-        sessionId: dto.sessionId,
-        messageId: assistant.id,
-        responseText: crisisResponse,
-        safety: { classification: "mental_health_crisis" as const, actions: ["show_crisis_resources"] },
-      };
     }
-
-    if (mentalHealthNeed.needsSupport) {
-      // Non-crisis mental health support needed
-      this.logger.log({
-        event: 'mental_health_support_detected',
-        sessionId: dto.sessionId,
-        category: mentalHealthNeed.category,
-        keywords: mentalHealthNeed.keywords,
-      });
-
-      // Select appropriate template based on category
-      let mentalHealthResponse: string;
-      if (mentalHealthNeed.category === "isolation") {
-        mentalHealthResponse = ResponseTemplates.MH3({
-          isFirstMessage,
-          userText: dto.userText,
-          locale: session.locale || dto.locale,
-        });
-      } else {
-        // depression or support-seeking
-        mentalHealthResponse = ResponseTemplates.MH2({
-          isFirstMessage,
-          userText: dto.userText,
-          locale: session.locale || dto.locale,
-        });
-      }
-
-      const assistant = await this.prisma.message.create({
-        data: {
-          sessionId: dto.sessionId,
-          role: "assistant",
-          text: mentalHealthResponse,
-          safetyClassification: "mental_health_support",
-          latencyMs: Date.now() - started,
-        },
-      });
-
-      this.analytics.emit("mental_health_support_provided", {
-        category: mentalHealthNeed.category,
-        keywords: mentalHealthNeed.keywords,
-      }, dto.sessionId).catch(err =>
-        this.logger.warn(`Analytics emit failed: ${err.message}`)
-      );
-
-      return {
-        sessionId: dto.sessionId,
-        messageId: assistant.id,
-        responseText: mentalHealthResponse,
-        safety: { classification: "mental_health_support" as const, actions: [] },
-      };
-    }
+    // Past the safety / escalation / crisis gates: this is an ordinary turn, and
+    // without the user's message on record the normal pipeline (history,
+    // citations, review) cannot run — fail the way it always has.
+    if (userMsgPersistError) throw userMsgPersistError;
 
     // 1.6.5. Check for greeting flow interruption (before greeting check)
     // If user sends non-greeting message during active greeting flow, complete it silently
@@ -1122,7 +1425,7 @@ export class ChatService {
 
     // TIMING: Track RAG retrieval time
     const ragStarted = Date.now();
-    const ragSpan = this.observability.startSpan(obsTrace, 'rag_retrieval', { query: dto.userText?.substring(0, 200), cancerType: sessionCancerType });
+    const ragSpan = this.observability.startSpan(obsTrace, 'rag_retrieval', { query: dto.userText?.substring(0, 200), cancerType: turnCancerType });
     let evidenceChunks: any[] = [];
     if (earlyEvidenceChunks.length > 0) {
       // Reuse early RAG retrieval from urgent check to avoid double retrieval
@@ -1131,7 +1434,7 @@ export class ChatService {
       // ─── Phase 2: Multi-call retrieval for complex queries ──────────
       // Build session context for the query decomposer
       const sessionCtx: SessionContext = {
-        cancerType: sessionCancerType,
+        cancerType: turnCancerType,
         district: null, // TODO: extract from session when available
         budgetConcern: false, // TODO: detect and persist
         userContext,
@@ -1181,10 +1484,11 @@ export class ChatService {
           : dto.userText;
 
         if (mightBeIdentifyQuestion) {
-          const cancerType = detectCancerType(dto.userText, sessionCancerType);
-          evidenceChunks = await this.rag.retrieveWithExpansion(queryToUse, 6, cancerType, undefined, undefined, queryType);
+          evidenceChunks = await this.rag.retrieveWithExpansion(queryToUse, 6, turnCancerType, undefined, undefined, queryType);
         } else {
-          evidenceChunks = await this.rag.retrieveWithMetadata(queryToUse, 6, sessionCancerType, queryType);
+          // #170: was `sessionCancerType` — a stale tag rewrote a mouth-cancer
+          // query into "... lung cancer prevention".
+          evidenceChunks = await this.rag.retrieveWithMetadata(queryToUse, 6, turnCancerType, queryType);
         }
 
         if (crossLingualResult.detectedLanguage !== "en") {
@@ -1199,6 +1503,9 @@ export class ChatService {
       this.logger.error(`RAG retrieval failed: ${ragError.message} — continuing with empty evidence`);
       evidenceChunks = [];
     } }
+    // #170: evidence about a different disease site than the one the user named
+    // may not answer the question (early chunks were already scoped above).
+    evidenceChunks = this.scopeEvidenceToAskedSites(evidenceChunks, askedSites, dto.sessionId, "primary");
     const ragMs = Date.now() - ragStarted;
     this.observability.endSpan(ragSpan, {
       chunksReturned: evidenceChunks.length,
@@ -1221,6 +1528,10 @@ export class ChatService {
       }
     }
 
+    // 4.6. #126: a pregnancy question that does not ask about breastfeeding must
+    // not be composed from lactation sections (verbatim cut, no rewording).
+    evidenceChunks = this.scopeEvidenceToScenario(evidenceChunks, dto.userText, dto.sessionId, "primary");
+
     const kbDocIds: string[] = Array.from(new Set(evidenceChunks.map(c => c.docId)));
 
     // 5. Intent classification (moved before evidence gate to provide context)
@@ -1232,7 +1543,7 @@ export class ChatService {
       { status: 'ok', approvedChunks: evidenceChunks, reasonCode: null, shouldAbstain: false, confidence: "high", quality: "strong" }, // Temporary gate result for classification
       safetyResult.classification,
       { hasGenerallyAsking },
-      { userContext, emotionalState, cancerType: sessionCancerType } // Pass session context (emotionalState already updated above)
+      { userContext, emotionalState, cancerType: turnCancerType } // Pass session context (emotionalState already updated above)
     );
 
     // ─── Phase 1: Agentic Intent Router (6 high-level categories) ─────
@@ -1255,7 +1566,7 @@ export class ChatService {
     // Check if this query benefits from the Phase 3 planning path
     // (Navigation, Schemes, Psychosocial with structured template matches)
     const sessionCtxForPlanner: SessionContext = {
-      cancerType: sessionCancerType,
+      cancerType: turnCancerType,
       district: null,
       budgetConcern: false,
       userContext,
@@ -1264,6 +1575,38 @@ export class ChatService {
 
     let structuredHospitalResults: HospitalSearchResult[] | null = null;
     let structuredHospitalGeography: HospitalSearchGeography | null = null;
+
+    // ─── Practical questions (issue #260) ─────────────────────────────
+    // Paying for treatment, where to go, travel and lodging, with NO medical
+    // content (see practical/practical-router.ts for the rule). Every safety,
+    // urgency, mental-health and greeting gate has already run above and
+    // returned for the messages it catches; nothing here runs before them.
+    // The reply is built without the LLM: from the verified financial support
+    // file, from the hospital directory, or as one fixed reply saying Suchi
+    // has no confirmed information.
+    const practical = this.buildPracticalReply(dto.userText, agenticIntent.category, dto.sessionId);
+    if (practical) {
+      const assistant = await this.persistAssistantMessage(dto.sessionId, practical.text, [], [], {
+        safetyClassification: "normal",
+        latencyMs: Date.now() - started,
+        kbDocIds: [],
+        // Built without retrieval, so the evidence gate never ran. The gate
+        // flag is left unset (the column's default) and the quality field
+        // marks the reply as a deterministic practical one, per kind.
+        evidenceQuality: `practical_${practical.kind}`,
+        locale: disclaimerLocale,
+        userText: dto.userText,
+      });
+      this.analytics
+        .emit("practical_reply", { kind: practical.kind, category: agenticIntent.category }, dto.sessionId)
+        .catch((err) => this.logger.warn(`Analytics emit failed: ${err.message}`));
+      return {
+        sessionId: dto.sessionId,
+        messageId: assistant.id,
+        responseText: dto.channel === "voice" ? stripForVoice(deduplicateResponse(assistant.text)) : assistant.text,
+        safety: { classification: "normal" as const, actions: [] },
+      };
+    }
 
     if (this.executionPlanner.needsPlanning(dto.userText, agenticIntent.category, intentResult.intent)) {
       const plan = this.executionPlanner.plan(
@@ -1303,7 +1646,8 @@ export class ChatService {
             const quickVerify = this.outputVerifier.quickVerify(
               phase3Response,
               executionResult.mergedChunks,
-              dto.userText
+              dto.userText,
+              disclaimerLocale
             );
             if (quickVerify.fixedContent) {
               phase3Response = quickVerify.fixedContent;
@@ -1443,10 +1787,14 @@ export class ChatService {
 
     // If evidence is weak or insufficient, try expanded retrieval
     if ((gateResult.quality === "weak" || gateResult.quality === "insufficient") && !mightBeIdentifyQuestion) {
-      const cancerType = detectCancerType(dto.userText, sessionCancerType);
-      const expandedChunks = await this.rag.retrieveWithExpansion(dto.userText, 6, cancerType, undefined, undefined, queryType);
+      const expandedChunks = this.scopeEvidenceToAskedSites(
+        await this.rag.retrieveWithExpansion(dto.userText, 6, turnCancerType, undefined, undefined, queryType),
+        askedSites,
+        dto.sessionId,
+        "expansion"
+      );
       if (expandedChunks.length > evidenceChunks.length) {
-        evidenceChunks = expandedChunks;
+        evidenceChunks = this.scopeEvidenceToScenario(expandedChunks, dto.userText, dto.sessionId, "expansion"); // #126
         // Re-run evidence gate with expanded chunks
         gateResult = await this.evidenceGate.validateEvidence(
           evidenceChunks,
@@ -1462,11 +1810,10 @@ export class ChatService {
     if (gateResult.status === 'insufficient') {
       this.logger.warn(`Evidence gate BLOCKED: ${gateResult.reasonCode} - ${gateResult.reason || 'insufficient evidence'}`);
       
-      // Generate SafeFallbackResponse (no medical content)
-      const safeFallback = this.abstention.generateSafeFallbackResponse(
-        gateResult.reasonCode || 'NO_RESULTS',
-        queryType
-      );
+      // Generate SafeFallbackResponse (no medical content). A practical
+      // question with no medical content gets the practical reply instead,
+      // which does not send a funding question to a clinician (issue #260).
+      const safeFallback = this.evidenceGateFallbackReply(dto.userText, gateResult.reasonCode || 'NO_RESULTS', queryType, agenticIntent.category);
 
       // Attach deterministic citations if evidence exists (template/abstention path)
       const { modifiedText, citations } = this.attachDeterministicCitationsIfNeeded(
@@ -1718,7 +2065,7 @@ export class ChatService {
             dto.userText,
             evidenceChunks,
             false,
-            { hasGenerallyAsking, cancerType: sessionCancerType, emotionalState, intent: intentResult.intent, patientState },
+            { hasGenerallyAsking, cancerType: turnCancerType, emotionalState, intent: intentResult.intent, patientState },
             undefined,
             obsTrace?.id
           ),
@@ -2057,7 +2404,7 @@ export class ChatService {
 
       // Detect cancer type for cancer-type-specific responses
       // Always detect from query text — not just for identify questions — so essential term injection works
-      const cancerType = detectCancerType(dto.userText, sessionCancerType);
+      const cancerType = turnCancerType;
 
       // DETERMINISTIC PRE-EXTRACTION: Extract structured entities from chunks before LLM
       const extractionStarted = Date.now();
@@ -2095,7 +2442,18 @@ export class ChatService {
 
       // POST-PROCESSING: Check completeness and fill gaps if needed
       const completenessResult = this.structuredExtractor.checkCompleteness(responseText, extraction, queryType);
-      
+
+      // The disclaimer's locale signal (#163) plus Romanized Hinglish, which it
+      // cannot see: the fallback block is spliced into this body, so it has to
+      // be readable next to it (#186).
+      const fallbackContent = completenessResult.meetsPolicy
+        ? ""
+        : this.structuredExtractor.generateFallbackContent(
+            completenessResult.missing,
+            extraction,
+            resolveFallbackLocale(disclaimerLocale, dto.userText, responseText)
+          );
+
       // Structured logging for completeness outcomes (observability)
       this.logger.log({
         event: "completeness_check",
@@ -2120,7 +2478,9 @@ export class ChatService {
             required: completenessResult.coverage.timeline.required,
           },
         },
-        fallbackInserted: !completenessResult.meetsPolicy && completenessResult.missing.diagnosticTests.length + completenessResult.missing.warningSigns.length > 0,
+        // Reflects the block we actually built: a reply whose language has no
+        // reviewed labels yet gets none, and the log must not claim one (#186).
+        fallbackInserted: fallbackContent.length > 0,
         meetsPolicy: completenessResult.meetsPolicy,
       });
       
@@ -2129,7 +2489,6 @@ export class ChatService {
           `Response incomplete: tests=${completenessResult.coverage.diagnosticTests.found}/${completenessResult.coverage.diagnosticTests.required}, ` +
           `signs=${completenessResult.coverage.warningSigns.found}/${completenessResult.coverage.warningSigns.required}`
         );
-        const fallbackContent = this.structuredExtractor.generateFallbackContent(completenessResult.missing, extraction);
         if (fallbackContent) {
           // Try multiple insertion points (most specific first)
           const insertionPatterns = [
@@ -2179,8 +2538,11 @@ export class ChatService {
         );
         // Check for red flags in user text
         const hasRedFlags = /\b(bleeding|blood|severe|emergency|urgent|difficulty breathing|chest pain|fainting)\b/i.test(dto.userText);
-        const abstentionResponse = this.responseValidator.generateAbstentionResponse(hasRedFlags);
-        
+        // A practical question with no medical content gets the practical
+        // reply, never "NCI sources ... consult a clinician" (issue #260).
+        // Medical questions keep the existing wording.
+        const abstentionResponse = this.ungroundedAbstentionReply(dto.userText, hasRedFlags, agenticIntent.category);
+
         const assistant = await this.prisma.message.create({
           data: {
             sessionId: dto.sessionId,
@@ -2233,20 +2595,24 @@ export class ChatService {
           // Regenerate with stricter prompt (cancerType already detected above)
           const llm2Started = Date.now();
           llmCallCount++;
-          responseText = await this.llm.generateWithCitations(
-            "explain",
-            "",
-            dto.userText,
-            evidenceChunks,
-            true,
-            { hasGenerallyAsking, cancerType, emotionalState, intent: intentResult.intent, patientState, channel: dto.channel },
-            undefined,
-            obsTrace?.id
-          );
+          // Bounded by the turn deadline (#225): unwrapped, this call claimed a
+          // fresh LLM_TIMEOUT_MS (45s) and could finish long after the 55s
+          // controller timeout. On overrun the turn degrades via handle().
+          responseText = await this.llmWithDeadline(requestDeadlineMs, "identify-regeneration", () =>
+            this.llm.generateWithCitations(
+              "explain",
+              "",
+              dto.userText,
+              evidenceChunks,
+              true,
+              { hasGenerallyAsking, cancerType, emotionalState, intent: intentResult.intent, patientState, channel: dto.channel },
+              undefined,
+              obsTrace?.id
+            ), signal);
           const llm2Ms = Date.now() - llm2Started;
           this.logger.log({ event: 'identify_regeneration', sessionId: dto.sessionId, llm2Ms, reason: validation.missing });
           responseText = ResponseTemplates.explainModeFrame(responseText, dto.userText, evidenceChunks, queryType);
-          responseText = this.applyEssentialTermFallback(responseText, extraction, queryType);
+          responseText = this.applyEssentialTermFallback(responseText, extraction, queryType, disclaimerLocale, dto.userText);
           
           // Re-validate after regeneration
           const revalidationResult = this.responseValidator.validate(responseText, evidenceChunks);
@@ -2254,7 +2620,7 @@ export class ChatService {
             // Only abstain for non-informational queries
             this.logger.warn(`Regenerated response still contains ungrounded entities`);
             const hasRedFlags = /\b(bleeding|blood|severe|emergency|urgent|difficulty breathing|chest pain|fainting)\b/i.test(dto.userText);
-            const abstentionResponse = this.responseValidator.generateAbstentionResponse(hasRedFlags);
+            const abstentionResponse = this.ungroundedAbstentionReply(dto.userText, hasRedFlags, agenticIntent.category);
             
             const assistant = await this.prisma.message.create({
               data: {
@@ -2443,11 +2809,14 @@ export class ChatService {
         if (Date.now() < requestDeadlineMs - this.MIN_BUDGET_FOR_LLM_MS) {
           const llm3Started = Date.now();
           llmCallCount++;
-          responseText = await this.llm.generateWithCitations("explain", "", dto.userText, evidenceChunks, mightBeIdentifyQuestion, { hasGenerallyAsking, cancerType, emotionalState, intent: intentResult.intent, patientState, channel: dto.channel }, undefined, obsTrace?.id);
+          // Bounded by the turn deadline (#225) — see identify-regeneration.
+          responseText = await this.llmWithDeadline(requestDeadlineMs, "citation-regeneration", () =>
+            this.llm.generateWithCitations("explain", "", dto.userText, evidenceChunks, mightBeIdentifyQuestion, { hasGenerallyAsking, cancerType, emotionalState, intent: intentResult.intent, patientState, channel: dto.channel }, undefined, obsTrace?.id),
+            signal);
         const llm3Ms = Date.now() - llm3Started;
         this.logger.log({ event: 'citation_regeneration', sessionId: dto.sessionId, llm3Ms });
         responseText = ResponseTemplates.explainModeFrame(responseText, dto.userText, evidenceChunks, queryType);
-        responseText = this.applyEssentialTermFallback(responseText, extraction, queryType);
+        responseText = this.applyEssentialTermFallback(responseText, extraction, queryType, disclaimerLocale, dto.userText);
         const retryExtractionResult = this.citationService.extractCitations(responseText, evidenceChunks);
         citations = retryExtractionResult.citations;
         let retryOrphanCount = retryExtractionResult.orphanCount;
@@ -2530,7 +2899,8 @@ export class ChatService {
       const phase3Verification = this.outputVerifier.quickVerify(
         responseText,
         evidenceChunks,
-        dto.userText
+        dto.userText,
+        disclaimerLocale
       );
       if (phase3Verification.fixedContent) {
         responseText = phase3Verification.fixedContent;
@@ -2673,7 +3043,7 @@ export class ChatService {
         dto.userText,
         evidenceChunks,
         false,
-        { emotionalState, cancerType: sessionCancerType, patientState },
+        { emotionalState, cancerType: turnCancerType, patientState },
         undefined,
         obsTrace?.id
       ),
@@ -2700,16 +3070,18 @@ export class ChatService {
       this.logger.warn(`Citation validation RED (no citations): ${citationValidation.errors?.join(", ")}`);
       // Retry once only if request budget allows
       if (Date.now() < requestDeadlineMs - this.MIN_BUDGET_FOR_LLM_MS) {
-        responseText = await this.llm.generateWithCitations(
-          systemPrompt,
-          "",
-          dto.userText,
-          evidenceChunks,
-          false,
-          { emotionalState, cancerType: sessionCancerType, patientState },
-          undefined,
-          obsTrace?.id
-        );
+        // Bounded by the turn deadline (#225) — see identify-regeneration.
+        responseText = await this.llmWithDeadline(requestDeadlineMs, "patient-citation-regeneration", () =>
+          this.llm.generateWithCitations(
+            systemPrompt,
+            "",
+            dto.userText,
+            evidenceChunks,
+            false,
+            { emotionalState, cancerType: turnCancerType, patientState },
+            undefined,
+            obsTrace?.id
+          ), signal);
       const patientRetryExtractionResult = this.citationService.extractCitations(responseText, evidenceChunks);
       citations = patientRetryExtractionResult.citations;
       patientOrphanCount = patientRetryExtractionResult.orphanCount;
@@ -2866,6 +3238,35 @@ export class ChatService {
    * standard terms that users expect for a given cancer type.
    * This is a deterministic safety net — no LLM call needed.
    */
+  /**
+   * Issue #170: drop evidence whose source document is about a different
+   * disease site than the one the user's message names. Zero chunks left is the
+   * intended safe failure — the evidence gate then abstains instead of letting
+   * lung content answer a mouth-cancer question.
+   */
+  private scopeEvidenceToAskedSites<T extends { chunkId?: string; docId?: string; document?: { title?: string | null } | null }>(
+    chunks: T[],
+    askedSites: string[],
+    sessionId: string,
+    stage: string
+  ): T[] {
+    if (!chunks || chunks.length === 0 || askedSites.length === 0) return chunks;
+    const { kept, dropped } = scopeChunksToAskedSites(chunks, askedSites);
+    if (dropped.length > 0) {
+      this.logger.log({
+        event: "disease_site_scope_applied",
+        sessionId,
+        stage,
+        askedSites,
+        kept: kept.length,
+        dropped: dropped.length,
+        // Ids only — no query text (it can be the patient's own words).
+        droppedDocIds: Array.from(new Set(dropped.map((c) => c.docId))).slice(0, 6),
+      });
+    }
+    return kept;
+  }
+
   private injectEssentialTermsIfMissing(responseText: string, cancerType: string | null, queryType: string): string {
     if (!cancerType) return responseText;
 
@@ -2959,6 +3360,35 @@ export class ChatService {
     return responseText + addendum;
   }
 
+  /**
+   * Issue #126: evidence applicability by scenario. A question about pregnancy
+   * that does not ask about breastfeeding gets the lactation sections cut out of
+   * its evidence (verbatim section removal — no text is written), and chunks
+   * that are only about lactation are dropped.
+   */
+  private scopeEvidenceToScenario<T extends { chunkId: string; docId?: string; content: string; document?: { title?: string | null } | null }>(
+    chunks: T[],
+    userText: string,
+    sessionId: string,
+    stage: string
+  ): T[] {
+    if (!chunks || chunks.length === 0) return chunks;
+    const result = scopeEvidenceToPregnancyScenario(chunks, userText);
+    if (result.trimmedChunkIds.length > 0 || result.droppedChunkIds.length > 0) {
+      this.logger.log({
+        event: "scenario_section_filter_applied",
+        scenario: "pregnancy_not_nursing",
+        sessionId,
+        stage,
+        // Ids only — no query text (it can be the patient's own words).
+        trimmedChunkIds: result.trimmedChunkIds.slice(0, 6),
+        droppedChunkIds: result.droppedChunkIds.slice(0, 6),
+        kept: result.chunks.length,
+      });
+    }
+    return result.chunks;
+  }
+
   private passesIdentifyRubric(text: string): { ok: boolean; missing: string[] } {
     const missing: string[] = [];
 
@@ -3014,10 +3444,21 @@ export class ChatService {
    * Reapply essential-term / completeness fallback after any regeneration that replaces responseText.
    * Call after identify regeneration and citation regeneration so injected terms are not lost.
    */
-  private applyEssentialTermFallback(responseText: string, extraction: StructuredInfo, queryType: string): string {
+  private applyEssentialTermFallback(
+    responseText: string,
+    extraction: StructuredInfo,
+    queryType: string,
+    locale?: string | null,
+    userText?: string
+  ): string {
     const completenessResult = this.structuredExtractor.checkCompleteness(responseText, extraction, queryType);
     if (completenessResult.meetsPolicy) return responseText;
-    const fallbackContent = this.structuredExtractor.generateFallbackContent(completenessResult.missing, extraction);
+    // The block is written in the language of the body it is spliced into (#186).
+    const fallbackContent = this.structuredExtractor.generateFallbackContent(
+      completenessResult.missing,
+      extraction,
+      resolveFallbackLocale(locale, userText, responseText)
+    );
     if (!fallbackContent) return responseText;
     const insertionPatterns = [
       /(\n\n\*\*Questions to Ask Your Doctor:\*\*)/i,
@@ -3262,24 +3703,105 @@ export class ChatService {
    * @param options - Additional message fields
    * @returns The created message object
    */
+  /**
+   * The reply when a draft names entities its evidence does not support.
+   * A practical question with no medical content (money, documents, travel,
+   * lodging) gets the plain practical reply, which points to the official
+   * PM-JAY helpline and site. It never tells a family with a funding question
+   * to "consult a clinician" about "NCI sources" (issue #260, cause 5).
+   * Every other message keeps the existing medical abstention, word for word.
+   */
+  private ungroundedAbstentionReply(
+    userText: string,
+    hasRedFlags: boolean,
+    category?: AgenticIntentResult["category"],
+  ): string {
+    return this.practicalUnknownIfApplicable(userText, category) ?? this.responseValidator.generateAbstentionResponse(hasRedFlags);
+  }
+
+  /** The evidence gate's fallback, with the same practical split. */
+  private evidenceGateFallbackReply(
+    userText: string,
+    reasonCode: string,
+    queryType: string,
+    category?: AgenticIntentResult["category"],
+  ): string {
+    return (
+      this.practicalUnknownIfApplicable(userText, category) ??
+      this.abstention.generateSafeFallbackResponse(reasonCode, queryType)
+    );
+  }
+
+  /**
+   * The practical "I do not know", or null to keep the existing wording: for
+   * a medical, emergency or psychosocial message, or when the verified file
+   * cannot be read.
+   */
+  private practicalUnknownIfApplicable(userText: string, category?: AgenticIntentResult["category"]): string | null {
+    if (category === "EMERGENCY" || category === "PSYCHOSOCIAL") return null;
+    try {
+      return isPracticalNonMedical(userText) ? practicalUnknownReply() : null;
+    } catch (err: any) {
+      this.logger.error(`practical unknown reply unavailable: ${err?.message ?? err}`);
+      return null;
+    }
+  }
+
+  /**
+   * The deterministic reply to a practical question (issue #260), or null for
+   * a message that takes the ordinary pipeline: any medical content, an
+   * emergency or psychosocial category, a question this does not cover, or a
+   * failure here (which must never cost the user a reply).
+   */
+  private buildPracticalReply(
+    text: string,
+    category: AgenticIntentResult["category"],
+    sessionId: string,
+  ): { kind: "pay" | "unverified" | "ask_place" | "where"; text: string } | null {
+    if (category === "EMERGENCY" || category === "PSYCHOSOCIAL") return null;
+    try {
+      const route = routePracticalQuestion(text);
+      if (!route) return null;
+      switch (route.kind) {
+        case "pay":
+          return { kind: "pay", text: buildFinancialAnswer(route) };
+        case "unverified":
+          return { kind: "unverified", text: practicalUnknownReply() };
+        case "where": {
+          if (!route.place) return { kind: "ask_place", text: ASK_PLACE_REPLY };
+          const outcome = this.executionPlanner.searchForPlace(text, route.place);
+          if (!outcome) return null; // directory not loaded: the ordinary path
+          return { kind: "where", text: buildHospitalAnswer(route.place, outcome) };
+        }
+      }
+    } catch (err: any) {
+      this.logger.error(`practical reply failed for session ${sessionId}: ${err?.message ?? err}`);
+      return null;
+    }
+    return null;
+  }
+
   private async persistAssistantMessage(
     sessionId: string,
     text: string,
-    citations: Array<{ docId: string; chunkId: string; position: number; citationText: string }>,
+    citations: PersistCitation[],
+    evidenceChunks: any[],
+    options: PersistAssistantOptions & { bestEffort: true }
+  ): Promise<{ id: string | undefined; text: string }>;
+  private async persistAssistantMessage(
+    sessionId: string,
+    text: string,
+    citations: PersistCitation[],
+    evidenceChunks: any[],
+    options: PersistAssistantOptions
+  ): Promise<{ id: string; text: string }>;
+  private async persistAssistantMessage(
+    sessionId: string,
+    text: string,
+    citations: PersistCitation[],
     evidenceChunks: any[], // EvidenceChunk[] - using any to avoid type complexity
-    options: {
-      safetyClassification: string;
-      latencyMs: number;
-      kbDocIds?: string[];
-      evidenceQuality?: string;
-      evidenceGatePassed?: boolean;
-      abstentionReason?: string;
-      /** Session/request locale — the disclaimer engine's only source of bh/mai. */
-      locale?: string | null;
-      /** The user's own message — language fallback when nothing else is conclusive. */
-      userText?: string;
-    }
-  ): Promise<{ id: string; text: string }> {
+    options: PersistAssistantOptions
+  ): Promise<{ id: string | undefined; text: string }> {
     // PHASE 2.5+: Ensure citation markers are present in response text for LLM judge compliance
     // The judge looks for [citation:docId:chunkId] markers in the response text
     let finalText = text;
@@ -3322,7 +3844,36 @@ export class ChatService {
       }
     }
 
-    // Create the message (with retry for transient pool exhaustion)
+    // Create the message (with retry for transient pool exhaustion).
+    // bestEffort (safety/escalation replies): a write that still fails is
+    // logged and the reply text is returned without an id — never thrown.
+    let assistant: { id: string; text: string };
+    try {
+      assistant = await this.persistAssistantRow(sessionId, finalText, citations, evidenceChunks, options);
+    } catch (err: any) {
+      if (!options.bestEffort) throw err;
+      this.logger.error(
+        `[safety-persist] could not persist ${options.safetyClassification} reply for session ${sessionId} (${errorTag(err)}); returning it to the user anyway`,
+      );
+      return { id: undefined, text: finalText };
+    }
+
+    // Persist review record (non-blocking)
+    this.reviewService.persistRecord(assistant.id, sessionId, reviewResult).catch(err =>
+      this.logger.warn(`ReviewRecord persist failed: ${err.message}`)
+    );
+
+    return { id: assistant.id, text: assistant.text };
+  }
+
+  /** Message row + citations for persistAssistantMessage. Throws on failure. */
+  private async persistAssistantRow(
+    sessionId: string,
+    finalText: string,
+    citations: PersistCitation[],
+    evidenceChunks: any[],
+    options: PersistAssistantOptions,
+  ): Promise<{ id: string; text: string }> {
     const assistant = await this.prismaRetry("persist:createMsg", () =>
       this.prisma.message.create({
         data: {
@@ -3358,18 +3909,19 @@ export class ChatService {
       );
     }
 
-    // Persist review record (non-blocking)
-    this.reviewService.persistRecord(assistant.id, sessionId, reviewResult).catch(err =>
-      this.logger.warn(`ReviewRecord persist failed: ${err.message}`)
-    );
-
-    return { id: assistant.id, text: assistant.text };
+    return assistant;
   }
 
   /**
-   * Formats structured hospital search results into an authoritative context block
-   * for the LLM. Injected into the checklist slot so hospital facts are treated as
-   * verified data, not probabilistic RAG retrieval.
+   * Formats structured hospital search results into a context block for the
+   * LLM. Injected into the checklist slot so hospital facts come from the
+   * directory record, not probabilistic RAG retrieval. The entries are as
+   * recorded in the SCCF directory and have not been independently verified.
+   *
+   * Only the fields the landing site shows are passed: name, city, state,
+   * type, departments, PMJAY status as recorded, a single valid phone, and
+   * distance. Never notes, navigation notes, doctors, cost tier, tier, score
+   * or flag text, even if a caller hands in a raw record that holds them.
    *
    * Returns empty string if no results (LLM falls back to KB markdown only).
    */
@@ -3388,21 +3940,11 @@ export class ChatService {
         .join(", ");
       const pmjay =
         h.pmjay_empanelled === true
-          ? "Yes"
+          ? "Yes, as recorded (confirm with the hospital)"
           : h.pmjay_empanelled === false
-            ? "No"
-            : "Unverified — confirm with hospital";
-      const ncg = h.ncg_member ? "Yes" : "No";
-      const tier = h.tier ? ` (Tier ${h.tier})` : "";
-      const phone = h.contact?.phone ? `\n  Phone: ${h.contact.phone}` : "";
-      const address = h.contact?.address ? `\n  Address: ${h.contact.address}` : "";
-      const navNotes =
-        h.navigation_notes?.length > 0
-          ? `\n  Navigation: ${h.navigation_notes.join(" | ")}`
-          : "";
-      const notes = h.notes
-        ? `\n  Notes: ${h.notes.substring(0, 200)}${h.notes.length > 200 ? "…" : ""}`
-        : "";
+            ? "No, as recorded"
+            : "Not recorded (confirm with the hospital)";
+      const phone = singleIndianPhone(h.contact?.phone) ? `\n  Phone: ${h.contact.phone}` : "";
 
       // Straight-line distance, rounded to the nearest 10km so the number
       // never implies more precision than a locality-level geocode carries.
@@ -3421,10 +3963,10 @@ export class ChatService {
             : ` | ~${Math.round(h.distance_km / 10) * 10} km away (straight-line)`
           : "";
 
-      return `[${i + 1}] ${h.name}${tier}
+      return `[${i + 1}] ${h.name}
   Type: ${h.type} | City: ${h.city}, ${h.state}${distance}
   Departments: ${depts || "Not specified"}
-  PMJAY: ${pmjay} | NCG Member: ${ncg} | Cost: ${h.cost_tier || "Unknown"}${phone}${address}${navNotes}${notes}`;
+  PMJAY: ${pmjay}${phone}`;
     };
 
     const regionalBlock =
@@ -3432,14 +3974,11 @@ export class ChatService {
         ? `--- ${this.regionalCentresHeading(geography)} ---\n${regional.map((h, i) => formatHospital(h, i)).join("\n\n")}`
         : "";
 
-    // NOTE: the instruction that told the model not to call a cross-border
-    // fallback "nearby" and not to invent a travel time lived here. It is a
-    // prompt change under chat/, so AGENTS.md §1.3 sends it through SCCF
-    // human/medical review in its own labelled PR rather than riding along
-    // with this structural one (PR #99 re-review). Until that lands, the only
-    // thing this block says about distance is what the stage heading says:
-    // "may involve significant travel" on the adjacent-state rung, "travel
-    // distance not established" on the unfiltered one.
+    // Travel and distance guidance: one paragraph, placed before the list.
+    // Supersedes #159 (cross-border caveat) and #181 (straight-line distance).
+    //
+    // SCCF sign-off: Gautam Gauri, SCCF Director, 2026-09-30 (AGENTS.md §1.3).
+    const travelAndDistance = this.travelAndDistanceGuidance(geography, regional.length > 0);
 
     const nationalBlock =
       national.length > 0
@@ -3448,17 +3987,65 @@ export class ChatService {
 
     const combinedBlocks = [regionalBlock, nationalBlock].filter(Boolean).join("\n\n");
 
-    return `=== VERIFIED HOSPITAL DIRECTORY DATA ===
-The following hospitals are from the Suchi Navigator structured database (verified entries). Use these facts directly — do NOT infer, embellish, or mention hospitals not listed here.
+    return `=== SCCF HOSPITAL DIRECTORY ENTRIES ===
+The following hospitals are entries recorded in the SCCF hospital directory. They have not been independently verified, and details can change. Use only these facts — do NOT infer, embellish, or mention hospitals not listed here. Tell the user, in their language, that details can change and that they should confirm with the hospital before travelling. PM-JAY status is as recorded and must be confirmed with the hospital. The type (government, trust or private) is as recorded and says nothing about cost.
 
 Present hospitals as "major treatment centres" or "cancer treatment centres." NEVER say "best hospital" or make definitive treatment recommendations.
 
-When national referral centres are listed, mention them naturally — e.g. "For complex or specialised care, patients from Bihar also travel to [TMH/AIIMS]."
+When national referral centres are listed, mention them naturally — e.g. "For complex or specialised care, patients from this region also travel to [TMH/AIIMS]."
 
-${combinedBlocks}
+${travelAndDistance ? `${travelAndDistance}\n\n` : ""}${combinedBlocks}
 
 MANDATORY: End your response with this exact sentence — "Hospital services, doctors, costs, and PM-JAY availability can change. Please confirm directly with the hospital before travel or payment."
 === END HOSPITAL DATA ===`;
+  }
+
+  /**
+   * The travel-and-distance paragraph for the hospital block, by search rung.
+   * Empty on rungs where the centres really are local (`city`, `state`) or no
+   * location was given.
+   *
+   * - `distance`: the patient's city is geocoded and the whole pool is sorted
+   *   by km with no state rung (owner direction 2026-09-30: km order, state
+   *   does not matter). Order is not a ranking. Figures are straight-line, so
+   *   the model says "about N km" and that the road or rail journey is longer,
+   *   never a travel time and never the word "straight-line" (a literal
+   *   translation means nothing to a rural Hindi speaker). A centre across a
+   *   state line may not take the patient's card: West Bengal runs Swasthya
+   *   Sathi rather than PM-JAY, and it holds the nearest centres for Seemanchal.
+   *   So the model names the state and tells the patient to confirm, without
+   *   asserting acceptance unless the record says so.
+   * - `adjacent_state` / `unfiltered`: the city is known but not geocoded (1 of
+   *   46 table entries today), so there are no km figures. "The directory has
+   *   no cancer centre in X" replaces "no centre serves X directly", which can
+   *   read to a patient as "you cannot be treated".
+   *
+   * `STRAIGHT-LINE distance, already rounded` is matched by deploy preflight
+   * check 9 (.claude/commands/deploy.md) and must stay while the block renders
+   * kilometre figures.
+   */
+  private travelAndDistanceGuidance(
+    geography: HospitalSearchGeography | null | undefined,
+    hasRegional: boolean
+  ): string {
+    const city = geography?.requestedCity?.trim() || null;
+    const state = geography?.resolvedState?.trim() || null;
+
+    if (geography?.stage === "distance") {
+      const order = hasRegional
+        ? `The nearest-centres list below is ordered by distance from ${city ?? "the patient's location"}, nearest first, regardless of state. Keep that order. It is not a ranking of quality or suitability; use each centre's Departments for that. `
+        : "";
+      const otherState = state ? `a state other than ${state}` : "a state other than the patient's own";
+      const scheme = state ? `${state} state scheme` : "state scheme";
+      return `${order}Each distance is a STRAIGHT-LINE distance, already rounded. If you mention one, say "about N km" (or "within 10 km") and add that the road or rail journey is longer; do not use the word "straight-line" with the patient. NEVER state or estimate a travel time, a road distance, or a journey duration. For any centre in ${otherState}, name its state and tell the patient to confirm with that hospital, before travelling, whether their PM-JAY card or ${scheme} is accepted there. Do not say whether it will or will not be accepted unless that centre's PMJAY field says so.`;
+    }
+
+    if (hasRegional && (geography?.stage === "adjacent_state" || geography?.stage === "unfiltered")) {
+      const where = city ?? state ?? "the patient's stated location";
+      return `The directory has no cancer centre in ${where}. The centres listed below are in other districts or states and may involve significant travel. Do NOT describe them as "nearby" or "close by", and do NOT state or estimate a travel time or distance.`;
+    }
+
+    return "";
   }
 
   /**

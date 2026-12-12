@@ -1,4 +1,5 @@
 import axios from "axios";
+import { readAttribution } from "../utils/attribution";
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || "/v1";
 
@@ -40,7 +41,19 @@ export interface ChatResponse {
   messageId: string;
   responseText: string;
   safety: {
-    classification: "normal" | "refusal" | "red_flag" | "self_harm";
+    /**
+     * "not_assessed" is client-side only. It marks a 504 timeout reply whose
+     * body carried no safety verdict, because the turn was cut off before the
+     * safety screens concluded (issue #221). It must never be read as normal.
+     */
+    classification:
+      | "normal"
+      | "refusal"
+      | "red_flag"
+      | "self_harm"
+      | "mental_health_crisis"
+      | "mental_health_support"
+      | "not_assessed";
     actions: Array<"show_emergency_banner" | "suggest_doctor_visit" | "end_conversation">;
     /**
      * Escalation copy for the emergency banner, sent with
@@ -106,7 +119,9 @@ function timeoutFallbackFrom(err: unknown): ChatResponse | null {
     messageId: `timeout-${Date.now()}`,
     responseText,
     safety: {
-      classification: rawSafety.classification ?? "normal",
+      // A body without a verdict means no safety screen had concluded. Older
+      // API builds always send "normal" here, so they render as before.
+      classification: rawSafety.classification ?? "not_assessed",
       actions: Array.isArray(rawSafety.actions) ? rawSafety.actions : [],
       ...(rawSafety.bannerText ? { bannerText: rawSafety.bannerText } : {})
     },
@@ -116,7 +131,11 @@ function timeoutFallbackFrom(err: unknown): ChatResponse | null {
 
 export const apiService = {
   async createSession(data: CreateSessionRequest): Promise<CreateSessionResponse> {
-    const response = await api.post<CreateSessionResponse>("/sessions", data);
+    // Attribution goes in the query string, never the body. See utils/attribution.ts.
+    const params = readAttribution();
+    const response = Object.keys(params).length > 0
+      ? await api.post<CreateSessionResponse>("/sessions", data, { params })
+      : await api.post<CreateSessionResponse>("/sessions", data);
     return response.data;
   },
 

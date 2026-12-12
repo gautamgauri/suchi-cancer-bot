@@ -35,6 +35,7 @@ import {
 import { RetrievalToolService } from "../rag/retrieval-tool.service";
 import { OutputVerifierService, VerificationResult } from "./output-verifier.service";
 import { EvidenceChunk } from "../evidence/evidence-gate.service";
+import { renderHospitalDirectorySection } from "./hospital-directory-render";
 
 /**
  * A line of chunk text that opens mid-word, i.e. on the tail of a word the
@@ -44,6 +45,31 @@ import { EvidenceChunk } from "../evidence/evidence-gate.service";
  * tested against many strings and `lastIndex` must not carry between them.
  */
 const LEADING_FRAGMENT_PATTERN = /^[a-z]+(?:\s|$)/;
+
+/**
+ * Shared empty set for a section that must not be emptied by cross-section
+ * bullet suppression — a REQUIRED section (see `executeTemplateStep`).
+ */
+const NO_SUPPRESSION: ReadonlySet<string> = new Set<string>();
+
+/**
+ * A chunk summary that is the source document's own apparatus, not information
+ * for a patient (issue #218). The PDQ summaries open with a paragraph about the
+ * editorial board that wrote them, and the Bihar research report opens with a
+ * preamble about itself; both score for a hospital question because they sit
+ * in the documents that answer it, and both were rendered as bullets under
+ * "Hospital / Treatment Centre Information". Matched against the extracted
+ * summary, case-insensitively; deliberately narrow so that KB prose is never
+ * dropped for merely mentioning a report.
+ */
+const DOCUMENT_BOILERPLATE_PATTERNS: RegExp[] = [
+  /\beditorial board\b/i,
+  /^(?:based|drawing) on (?:comprehensive|extensive|detailed|thorough) research\b/i,
+  /\bthe following report (?:details|describes|summari[sz]es|presents|lists)\b/i,
+  /^this (?:report|document|summary|pdq (?:summary|cancer information summary))\b/i,
+  /^(?:about|what is) (?:this )?pdq\b/i,
+  /^(?:updated|last (?:updated|modified|reviewed))\b/i,
+];
 
 // ─── Step Results ──────────────────────────────────────────────
 
@@ -190,7 +216,9 @@ export class PlanExecutorService {
         templateStep,
         stepResults,
         mergedChunks,
-        locale
+        locale,
+        plan.structuredHospitalResults ?? null,
+        plan.structuredHospitalGeography ?? null
       );
       stepResults.set(templateStep.stepId, result);
       responseText = result.renderedContent;
@@ -222,7 +250,8 @@ export class PlanExecutorService {
         responseText,
         mergedChunks,
         verifyStep.checks,
-        userText
+        userText,
+        locale
       );
 
       const verifyResult: VerifyStepResult = {
@@ -321,7 +350,9 @@ export class PlanExecutorService {
     step: TemplateStep,
     stepResults: Map<string, StepResult>,
     mergedChunks: EvidenceChunk[],
-    locale: string
+    locale: string,
+    hospitals: HospitalSearchResult[] | null = null,
+    geography: HospitalSearchGeography | null = null
   ): TemplateStepResult {
     const template = TEMPLATE_REGISTRY[step.templateId];
     if (!template) {
@@ -351,13 +382,68 @@ export class PlanExecutorService {
     // above. SCHEME_APPLICATION_CHECKLIST is exactly that shape: "Scheme
     // Overview" and "Eligibility Criteria" are both required and both carry
     // retrievalIntent "schemes" (Codex review, PR #174).
-    const emittedContent = new Set<string>();
+    //
+    // The suppression is per BULLET, not per section body (issue #214).
+    // HOSPITAL_VISIT_PREP's two retrieval sections carry DIFFERENT intents —
+    // "navigation" and "schemes" — so they are filled from two different
+    // retrieval steps whose chunk lists overlap without being identical. A
+    // whole-body comparison saw two unequal strings and printed both, so the
+    // Bihar accreditation chunk was listed under "Hospital / Treatment Centre
+    // Information" and again under "Financial Support Options". Comparing
+    // bullets shows the shared chunk once, under the first heading that claimed
+    // it, while each section keeps the evidence that is only its own (PM-JAY
+    // stays under the financial heading). An optional section left with no
+    // bullets of its own is not filled, so renderTemplate drops its heading —
+    // the same outcome #173 produced for a wholly duplicated section.
+    const emittedBullets = new Set<string>();
 
     for (const section of template.sections) {
       if (section.source === "template" && section.staticContent) {
         // Static content — use as-is
         filledSections.set(section.id, section.staticContent);
         filledIds.push(section.id);
+      } else if (
+        section.source === "retrieval" &&
+        section.retrievalIntent === "navigation" &&
+        hospitals &&
+        hospitals.length > 0
+      ) {
+        // The planner has already looked the patient's need up in the verified,
+        // geocoded directory and ranked the results by capability and distance
+        // (#148, #200). Until #218 this section ignored that and quoted whatever
+        // knowledge-base chunks the navigation retrieval returned, so a Darbhanga
+        // question was answered with Patna centres from a research report while
+        // HBCH Muzaffarpur, first in the directory results, was never shown.
+        const content = this.renderHospitalDirectorySection(
+          hospitals,
+          geography,
+          section.maxItems || 5
+        );
+        filledSections.set(section.id, content);
+        filledIds.push(section.id);
+        this.logger.debug({
+          event: "template_section_from_directory",
+          templateId: step.templateId,
+          sectionId: section.id,
+          hospitalCount: hospitals.length,
+          stage: geography?.stage ?? null,
+        });
+      } else if (
+        section.source === "retrieval" &&
+        (section.retrievalIntent === "navigation" || section.retrievalIntent === "schemes")
+      ) {
+        // Where to go and how to pay are never filled from retrieved chunks
+        // (issue #260). The hospital list comes from the directory, above, and
+        // scheme facts from the verified file. With neither, the section is
+        // left out: the first sentence of a retrieved chunk put breast cancer
+        // survival figures under "Scheme Overview" and Patna hospitals in
+        // answers to families elsewhere.
+        this.logger.debug({
+          event: "practical_section_without_verified_content_omitted",
+          templateId: step.templateId,
+          sectionId: section.id,
+        });
+        continue;
       } else if (section.source === "retrieval") {
         // Fill from retrieval results
         const intent = section.retrievalIntent || "education";
@@ -371,13 +457,11 @@ export class PlanExecutorService {
         if (relevantChunks.length > 0) {
           const maxItems = section.maxItems || 5;
           const content = this.formatChunksAsContent(
-            relevantChunks.slice(0, maxItems)
+            relevantChunks.slice(0, maxItems),
+            section.required ? NO_SUPPRESSION : emittedBullets,
+            emittedBullets
           );
-          if (
-            content.trim() &&
-            !section.required &&
-            emittedContent.has(content.trim())
-          ) {
+          if (!content.trim()) {
             this.logger.debug({
               event: "duplicate_template_section_skipped",
               templateId: step.templateId,
@@ -386,7 +470,6 @@ export class PlanExecutorService {
             });
             continue;
           }
-          if (content.trim()) emittedContent.add(content.trim());
           filledSections.set(section.id, content);
           filledIds.push(section.id);
         }
@@ -462,8 +545,18 @@ export class PlanExecutorService {
    * chunk rows carrying the same text (e.g. stale chunk rows left behind by an
    * earlier ingest run) — those reached the reader as the same sentence printed
    * twice in a row. See issue #67.
+   *
+   * `suppress` carries the fingerprints already shown under an EARLIER section
+   * of the same template, so a chunk retrieved for two intents is printed once
+   * (issue #214); pass {@link NO_SUPPRESSION} for a required section, which may
+   * never be emptied this way. Every bullet this call keeps is added to
+   * `record` for the sections that come after it.
    */
-  private formatChunksAsContent(chunks: EvidenceChunk[]): string {
+  private formatChunksAsContent(
+    chunks: EvidenceChunk[],
+    suppress: ReadonlySet<string> = NO_SUPPRESSION,
+    record: Set<string> = new Set()
+  ): string {
     if (chunks.length === 0) return "";
 
     const lines: string[] = [];
@@ -473,8 +566,18 @@ export class PlanExecutorService {
       const summary = this.extractSummary(chunk.content);
       if (!summary) continue;
 
+      if (DOCUMENT_BOILERPLATE_PATTERNS.some((p) => p.test(summary))) {
+        this.logger.debug({
+          event: "boilerplate_chunk_summary_skipped",
+          chunkId: chunk.chunkId,
+          docId: chunk.docId,
+          summary: summary.substring(0, 80),
+        });
+        continue;
+      }
+
       const fingerprint = summary.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
-      if (seenSummaries.has(fingerprint)) {
+      if (seenSummaries.has(fingerprint) || suppress.has(fingerprint)) {
         this.logger.debug({
           event: "duplicate_chunk_summary_skipped",
           chunkId: chunk.chunkId,
@@ -484,12 +587,22 @@ export class PlanExecutorService {
         continue;
       }
       seenSummaries.add(fingerprint);
+      record.add(fingerprint);
 
       const citation = `[citation:${chunk.docId}:${chunk.chunkId}]`;
       lines.push(`- ${summary} ${citation}`);
     }
 
     return lines.join("\n");
+  }
+
+  /** The directory-rendered hospital section (shared with the practical hospital answer). */
+  private renderHospitalDirectorySection(
+    hospitals: HospitalSearchResult[],
+    geography: HospitalSearchGeography | null,
+    maxItems: number
+  ): string {
+    return renderHospitalDirectorySection(hospitals, geography, maxItems);
   }
 
   /**
@@ -505,15 +618,27 @@ export class PlanExecutorService {
    *   - ingest markup is removed (`stripIngestMarkup`), and
    *   - a chunk that opens mid-sentence contributes from its first COMPLETE
    *     sentence onward (`dropLeadingSentenceFragment`).
+   *
+   * Each line's own list marker is removed as well (issue #158). Knowledge-base
+   * documents are numbered lists of sections (`### 4. Other Accredited
+   * Hospitals…`), and the chunker cuts them on length, so a continuation chunk
+   * opens on section 4 of a list whose 1–3 live in OTHER chunks. The chunk is
+   * re-emitted as one `- ` bullet, so the source's `4.` reached the reader as
+   * `- 4. …` — a list starting at 4 with no 1–3 anywhere — and, when that line
+   * was not taken as a heading, the first-sentence cut stopped at its `.` and
+   * the bullet was the bare `4.`. Only the marker goes; the words stay.
    */
   private extractSummary(content: string): string {
-    // Strip heading markers and bold, but keep the line structure so a heading
-    // stays a distinct line rather than colliding with the paragraph beneath it.
+    // Strip heading markers, bold and list markers, but keep the line structure
+    // so a heading stays a distinct line rather than colliding with the
+    // paragraph beneath it.
     const lines = content
       .replace(/\r\n/g, "\n")
       .split("\n")
       .map((line) =>
-        this.stripIngestMarkup(line.replace(/^\s*#{1,6}\s*/, "").replace(/\*\*/g, ""))
+        this.stripListMarkers(
+          this.stripIngestMarkup(line.replace(/^\s*#{1,6}\s*/, "").replace(/\*\*/g, ""))
+        )
           .replace(/\s+/g, " ")
           .trim()
       )
@@ -563,6 +688,35 @@ export class PlanExecutorService {
   }
 
   /**
+   * Drop a line's leading markdown list marker (issue #214).
+   *
+   * Parts of the knowledge base are deep-research reports, and their structure
+   * survives chunking: a chunk opens on a numbered report section and the lines
+   * under it are a bullet list. `extractSummary` re-attaches that opening line
+   * to the body with a colon, so the reader was handed the document's own
+   * scaffolding — `4. Other Accredited Hospitals with Surgical Oncology: -
+   * Savera Cancer and Multispeciality Hospital, Patna: NABH Recommended` — where
+   * a hospital name belonged.
+   *
+   * Only an ordinal or bullet at the START of a line goes, and the marker must
+   * be followed by whitespace: that is what makes it list scaffolding rather
+   * than prose. `2.5 lakh` and `20 May 2025` keep their digits, and a hyphen
+   * used as a dash mid-sentence is untouched. The loop handles a nested marker
+   * (`- 4. …`), which the chunker produces when it slices into a sub-list.
+   * Devanagari digits (`४.`) are ordinals too: Hindi documents number their
+   * sections the same way (issue #158).
+   */
+  private stripListMarkers(line: string): string {
+    let out = line;
+    for (let i = 0; i < 3; i++) {
+      const next = out.replace(/^\s*(?:[-*•+]|\(?[0-9०-९]{1,2}[.)])\s+/, "");
+      if (next === out) break;
+      out = next;
+    }
+    return out;
+  }
+
+  /**
    * Drop a chunk's opening partial sentence (issue #173).
    *
    * Chunking splits documents on length, not on sentence boundaries, so a
@@ -590,8 +744,10 @@ export class PlanExecutorService {
   private firstSentenceOrTruncate(text: string): string {
     if (!text) return "";
 
-    // Take first sentence or first 150 chars
-    const firstSentenceMatch = text.match(/^[^.!?]+[.!?]/);
+    // Take first sentence or first 150 chars. A sentence ends at a terminator
+    // followed by whitespace or the end, so the `.` of `1.5 lakh` does not cut
+    // the bullet down to `1.` (issue #158).
+    const firstSentenceMatch = text.match(/^[\s\S]+?[.!?](?=\s|$)/);
     if (firstSentenceMatch && firstSentenceMatch[0].length <= 200) {
       return firstSentenceMatch[0].trim();
     }

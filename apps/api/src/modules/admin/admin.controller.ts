@@ -1,5 +1,6 @@
 import { Controller, Get, Post, Patch, Query, Param, Body, Res, UseGuards, Logger } from "@nestjs/common";
 import { Response } from "express";
+import { SkipThrottle, Throttle } from "@nestjs/throttler";
 import { BasicAuthGuard } from "../../common/guards/basic-auth.guard";
 import { SchedulerOidcGuard } from "../../common/guards/scheduler-oidc.guard";
 import { AdminService } from "./admin.service";
@@ -19,6 +20,11 @@ import { ReviewQueueService } from "./review-queue.service";
 import { AnalyticsAdminService } from "./analytics-admin.service";
 import { LearningNoteService } from "./learning-note.service";
 
+// Admin/review portals fire several requests per page load and per inline
+// save, so the global default (20/min) is too tight here; 120/min still caps
+// Basic-auth and approval-token guessing. Cloud Scheduler routes skip
+// throttling entirely (OIDC-authenticated, shared Google source addresses).
+@Throttle({ default: { limit: 120, ttl: 60_000 } })
 @Controller("admin")
 export class AdminController {
   private readonly logger = new Logger(AdminController.name);
@@ -86,6 +92,7 @@ export class AdminController {
    * Cloud Scheduler endpoint - secured with OIDC token verification
    * Only accepts requests from the configured scheduler service account
    */
+  @SkipThrottle()
   @UseGuards(SchedulerOidcGuard)
   @Post("daily-report")
   async generateAndEmailReport(
@@ -144,6 +151,7 @@ export class AdminController {
    *
    * POST /admin/article-research  (OIDC-protected, triggered by Cloud Scheduler)
    */
+  @SkipThrottle()
   @UseGuards(SchedulerOidcGuard)
   @Post("article-research")
   async triggerArticleResearch() {
@@ -157,6 +165,7 @@ export class AdminController {
    *
    * POST /admin/hospital-research  (OIDC-protected, triggered by Cloud Scheduler)
    */
+  @SkipThrottle()
   @UseGuards(SchedulerOidcGuard)
   @Post("hospital-research")
   async triggerHospitalResearch() {
@@ -316,70 +325,25 @@ export class AdminController {
   }
 
   /**
-   * Social post approval. Linked from the approval email.
-   * Optional ?platforms=facebook,instagram,linkedin narrows which platforms to post to.
-   * URL: GET /admin/social/approve/:id?token=<hmac>[&platforms=facebook]
+   * Retired one-click social links (GET /admin/social/approve/:id and
+   * /admin/social/reject/:id). They changed state on a GET with tokens that
+   * never expired, so a mail scanner opening the email could publish. They
+   * now change nothing. Approval happens on the review page of the social
+   * module (GET /social/review/:id shows, POST publishes).
    */
-  @Get("social/approve/:id")
-  async approveSocialPost(
-    @Param("id") id: string,
-    @Query("token") token: string,
-    @Query("platforms") platforms: string | undefined,
-    @Query("approver") approver: string | undefined,
-    @Res() res: Response,
-  ): Promise<void> {
-    try {
-      const { title, published, failed } = await this.socialPost.approvePost(id, token, platforms, approver);
-      const platformLine = published.length > 0
-        ? `Published to: ${published.join(", ")}.${failed.length > 0 ? ` Failed: ${failed.join(", ")}.` : ""}`
-        : "No platforms were published (credentials may not be configured yet).";
-      res.status(200).send(this.buildContentResponseHtml(
-        "Social Post Approved",
-        `"${title}"<br><span style="font-size:13px">${platformLine}</span>`,
-        "#188038",
-      ));
-    } catch (err: unknown) {
-      const error = err as { status?: number; message?: string };
-      res.status(error.status ?? 500).send(this.buildContentResponseHtml(
-        "Approval Failed",
-        error.message ?? "Unexpected error",
-        "#d93025",
-      ));
-    }
+  @Get(["social/approve/:id", "social/reject/:id"])
+  retiredSocialLink(@Res() res: Response): void {
+    res.status(410).send(this.buildContentResponseHtml(
+      "Link retired",
+      "This approval link is no longer used and nothing was posted. New social posts arrive in a separate email with a review page.",
+      "#6b7280",
+    ));
   }
 
   /**
-   * Social post rejection. Linked from the approval email.
-   * URL: GET /admin/social/reject/:id?token=<hmac>
-   */
-  @Get("social/reject/:id")
-  async rejectSocialPost(
-    @Param("id") id: string,
-    @Query("token") token: string,
-    @Query("approver") approver: string | undefined,
-    @Res() res: Response,
-  ): Promise<void> {
-    try {
-      const { title } = await this.socialPost.rejectPost(id, token, approver);
-      res.status(200).send(this.buildContentResponseHtml(
-        "Social Post Rejected",
-        `The social post for "${title}" has been rejected and will not be published.`,
-        "#e37400",
-      ));
-    } catch (err: unknown) {
-      const error = err as { status?: number; message?: string };
-      res.status(error.status ?? 500).send(this.buildContentResponseHtml(
-        "Rejection Failed",
-        error.message ?? "Unexpected error",
-        "#d93025",
-      ));
-    }
-  }
-
-  /**
-   * Manual social post generation — for testing and re-generation of old articles.
-   * Looks up the slug in content-queue, generates Gemini copy, runs safety gate,
-   * and sends the approval email to all reviewers.
+   * Manual social post generation for an article. Article posts are in the
+   * clinical lane: a post is prepared only if the article is marked reviewed,
+   * otherwise the slug waits for review and the response says so.
    *
    * POST /admin/social/generate  { "slug": "chemotherapy" }  (basic-auth protected)
    */
@@ -390,7 +354,7 @@ export class AdminController {
     if (!slug) return { error: "slug is required" };
     this.logger.log(`Manual social post generation requested for slug="${slug}"`);
     const result = await this.socialPost.generateFromSlug(slug);
-    return { ok: true, slug, title: result.title, message: "Approval email sent to reviewers." };
+    return { ok: true, slug, title: result.title, status: result.status, reason: result.reason };
   }
 
   private buildContentResponseHtml(heading: string, body: string, color: string): string {
@@ -436,6 +400,7 @@ ${noteHtml}
    * Full automation (git push + deploy) is deferred (OD-001).
    * URL: POST /v1/admin/content/notify-publish (SchedulerOidcGuard — call daily)
    */
+  @SkipThrottle()
   @UseGuards(SchedulerOidcGuard)
   @Post("content/notify-publish")
   async notifyPublish() {
@@ -448,6 +413,7 @@ ${noteHtml}
    * Eval sessions are excluded. Call weekly via Cloud Scheduler.
    * URL: POST /v1/admin/housekeeping/run-retention
    */
+  @SkipThrottle()
   @UseGuards(SchedulerOidcGuard)
   @Post("housekeeping/run-retention")
   async runRetention() {
@@ -461,6 +427,7 @@ ${noteHtml}
    * send reminders. Called daily by Cloud Scheduler.
    * URL: POST /v1/admin/housekeeping/run-expiry
    */
+  @SkipThrottle()
   @UseGuards(SchedulerOidcGuard)
   @Post("housekeeping/run-expiry")
   async runDraftExpiry() {
@@ -487,6 +454,7 @@ ${noteHtml}
     return this.reviewQueue.markReviewed(sessionId, body.outcome, body.reviewerName);
   }
 
+  @SkipThrottle()
   @UseGuards(SchedulerOidcGuard)
   @Post("review-queue/send-digest")
   async sendReviewDigest() {
@@ -527,6 +495,7 @@ ${noteHtml}
 
   // ─── Learning Note (FR-LEARN-001) — first Monday of each month ───────────
 
+  @SkipThrottle()
   @UseGuards(SchedulerOidcGuard)
   @Post("learning-note/generate")
   async generateLearningNote(@Query("month") month?: string) {

@@ -1,10 +1,12 @@
 # LinkedIn organisation-page posting — setup and token rotation
 
-Suchi's social pipeline can publish an approved article to the **SCCF LinkedIn
-company page**. The code path is live (`postLinkedIn()` in
-`apps/api/src/modules/admin/social-post.service.ts`), but it stays inert until
-two secrets exist and are mounted on the Cloud Run service. Everything below is
-a human task: LinkedIn only issues posting tokens through a browser sign-in.
+Suchi's social module can publish an approved post to the **SCCF LinkedIn
+company page**. The client is `LinkedInClient` in
+`apps/api/src/modules/social/platforms/linkedin-x.clients.ts`. It stays inert
+until two secrets exist and are mounted on the Cloud Run service. Everything
+below is a human task, because LinkedIn issues posting tokens only through a
+browser sign-in. How posts are approved and recorded is in `docs/OPERATIONS.md`
+section 12.
 
 Related: issue #27, `docs/RELIABILITY_BACKLOG.md` (P2-6),
 `docs/DISTRIBUTION_PIPELINE_SPEC.md` (env var table).
@@ -12,7 +14,7 @@ Related: issue #27, `docs/RELIABILITY_BACKLOG.md` (P2-6),
 | What | Value |
 | --- | --- |
 | Env vars | `LINKEDIN_ACCESS_TOKEN`, `LINKEDIN_AUTHOR_URN` |
-| Secret Manager names | `linkedin-access-token`, `linkedin-author-urn` |
+| Secret Manager names | `LINKEDIN_ACCESS_TOKEN`, `LINKEDIN_AUTHOR_URN` |
 | GCP project | `gen-lang-client-0202543132` |
 | API | `POST https://api.linkedin.com/rest/posts` (versioned Posts API) |
 | Scope needed | `w_organization_social` (+ `r_organization_social` for step 3 only) |
@@ -100,7 +102,7 @@ The code expires in 30 minutes and is single-use.
 # recommended: the token goes straight into Secret Manager over the child
 # process's stdin — it never reaches stdout, argv, a shell history or a temp file
 npm run linkedin:auth -- exchange --code <code> \
-  --to-secret-manager linkedin-access-token
+  --to-secret-manager LINKEDIN_ACCESS_TOKEN
 ```
 
 **The token is never printed.** The script prints only metadata — granted
@@ -129,14 +131,14 @@ terminal variant, so a printing sink cannot be expressed, and
 `console.*` call is handed a token value. Please do not add the flag back.
 
 If a refresh token comes back it goes to a sibling destination —
-`linkedin-access-token-refresh` for `--to-secret-manager`, `<path>.refresh` for
+`LINKEDIN_ACCESS_TOKEN-refresh` for `--to-secret-manager`, `<path>.refresh` for
 `--out` — so neither value overwrites the other.
 
 With `--out`, step 3's manual `gcloud` path still works, and the file is already
 newline-free:
 
 ```bash
-gcloud secrets versions add linkedin-access-token --data-file=<path> \
+gcloud secrets versions add LINKEDIN_ACCESS_TOKEN --data-file=<path> \
   --project=gen-lang-client-0202543132
 shred -u <path>    # or rm; the file is a live 60-day credential
 ```
@@ -153,8 +155,8 @@ Naming matches the `--set-secrets` entries in `cloudbuild.yaml`.
 PROJECT=gen-lang-client-0202543132
 
 # First time only — create the secret containers
-gcloud secrets create linkedin-access-token --replication-policy=automatic --project=$PROJECT
-gcloud secrets create linkedin-author-urn  --replication-policy=automatic --project=$PROJECT
+gcloud secrets create LINKEDIN_ACCESS_TOKEN --replication-policy=automatic --project=$PROJECT
+gcloud secrets create LINKEDIN_AUTHOR_URN  --replication-policy=automatic --project=$PROJECT
 ```
 
 `--to-secret-manager` in step 2 already added the access-token version, so only
@@ -162,7 +164,7 @@ the author URN is left — it is not a secret value, just a configuration id:
 
 ```bash
 printf %s 'urn:li:organization:<id>' | \
-  gcloud secrets versions add linkedin-author-urn --data-file=- --project=$PROJECT
+  gcloud secrets versions add LINKEDIN_AUTHOR_URN --data-file=- --project=$PROJECT
 ```
 
 Manual alternative, if you used `--out` in step 2 (never edit a version in
@@ -170,7 +172,7 @@ place — always add a new one):
 
 ```bash
 printf %s '<access token>' | \
-  gcloud secrets versions add linkedin-access-token --data-file=- --project=$PROJECT
+  gcloud secrets versions add LINKEDIN_ACCESS_TOKEN --data-file=- --project=$PROJECT
 ```
 
 `printf %s` rather than `echo` — a trailing newline inside the token value
@@ -205,20 +207,18 @@ revision — see `docs/DEPLOYMENT.md`).
    captured and asserts the token appears in neither. It runs in CI in the
    "Build + config parity" job. If you used `--out`, delete the file once the
    secret version exists.
-1. **Configuration is visible.** Publish or re-send any article approval — the
-   social approval email now shows a **LinkedIn** copy block and a **"LinkedIn
-   only"** button, and the "Approve all" button counts 3 platforms. Those
-   elements are rendered only when both LinkedIn env vars are non-empty
-   (`liConfigured`), so their presence is itself the configuration check.
-2. **Posting works.** Click **LinkedIn only** on a real draft and check the SCCF
-   page feed. The confirmation email lists LinkedIn under published or failed.
-3. **If it failed**, read the Cloud Run log for `SocialPostService`:
+1. **Configuration is visible.** `GET /v1/social/tokens` with the admin login
+   reports LinkedIn as `ok`, with the expiry date, once both env vars are set.
+   In live mode the next approval email offers LinkedIn with a tick box.
+2. **Posting works.** Tick only LinkedIn on the review page of a real post and
+   check the SCCF page feed. The result email gives the post's link.
+3. **If it failed**, the result email and `GET /v1/social/posts` give the reason.
    - `401 — access token expired or revoked` → the 60-day token is dead, redo
      steps 2–4.
    - `403 — the token lacks w_organization_social, or the authorising member is
      not an ADMINISTRATOR/CONTENT_ADMIN` → the Community Management product is
      not approved on the app, or the member lost the page role.
-   - `invalid_author_urn` → `linkedin-author-urn` is not a full URN.
+   - `invalid_author_urn` → `LINKEDIN_AUTHOR_URN` is not a full URN.
    - `422` → usually the commentary; the service escapes LinkedIn "little text"
      reserved characters (`\ | { } @ [ ] ( ) < > # * _ ~`), which is why
      hashtags in LinkedIn copy render as literal text rather than links.
@@ -242,7 +242,7 @@ Note that refreshing does not extend the *refresh* token (365 days from first
 issue), so a full re-authorisation is still needed roughly once a year.
 
 Rotation writes a new secret version; nothing in the repo or the Cloud Run
-config changes. Prefer `--to-secret-manager linkedin-access-token` so the value
+config changes. Prefer `--to-secret-manager LINKEDIN_ACCESS_TOKEN` so the value
 never lands anywhere else.
 
 **Set a recurring calendar reminder at 55 days** ("Rotate Suchi LinkedIn token —
@@ -256,7 +256,8 @@ does not affect the chat service.
 ## 7. Turning LinkedIn off again
 
 Remove the two `--set-secrets` entries from **both** `cloudbuild.yaml` and
-`cloudbuild.gated.yaml` (they use replace semantics — keep them identical, and
-re-run `python3 scripts/check_deploy_config_parity.py`), then deploy. With the
-env vars absent, `postLinkedIn()` returns `not_configured` and the approval
-email omits LinkedIn entirely. No code change is required.
+`cloudbuild.gated.yaml`, keep them identical and re-run
+`python3 scripts/check_deploy_config_parity.py`, then deploy. With the env
+vars absent, LinkedIn is not offered in live mode. No code change is required.
+To stop all platforms at once without a deploy, use the pause switch in
+`docs/OPERATIONS.md` section 12.

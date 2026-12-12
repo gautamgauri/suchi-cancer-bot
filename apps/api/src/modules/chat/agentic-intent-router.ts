@@ -14,6 +14,8 @@
  */
 
 import { IntentType } from "./intent-classifier";
+import { hasMedicalContent, isPlaceSeekingQuestion } from "./practical/practical-router";
+import { allWordsKnown } from "./practical/allowed-words";
 
 export type AgenticCategory =
   | "EMERGENCY"
@@ -65,7 +67,9 @@ const EMERGENCY_PATTERNS: RegExp[] = [
 const SCHEMES_PATTERNS: RegExp[] = [
   // Government schemes — English
   /\b(ayushman|pmjay|pm-jay|pradhan\s+mantri)\b/i,
-  /\b(government|govt|sarkari)\s+(scheme|yojana|hospital|help|assistance)\b/i,
+  // "government hospital" is a kind of hospital, not a money question by
+  // itself (issue #260). Hospital questions are caught before this list.
+  /\b(government|govt|sarkari)\s+(scheme|yojana|help|assistance)\b/i,
   /\b(bpl|below\s+poverty)\b/i,
   /\b(financial|money|cost|afford|free|subsidized)\s+(help|assistance|support|treatment)\b/i,
   /\b(rashtriya|swasthya|bima|arogya)\b/i,
@@ -144,6 +148,16 @@ const NAVIGATION_PATTERNS: RegExp[] = [
   /आगे\s*क्या\s*(करना|करें|होगा)/i,
   // Hinglish
   /\b(kaun\s*sa|sabse\s*acha|nearest)\s*(hospital|doctor)\b/i,
+  // Hinglish, hospital named before the question word: "... hospital kaun sa hai".
+  // "kaun sa" must close the question (hai/hoga/?/end): "hospital me kaun si dawai
+  // di jaati hai" is a treatment question, and "doctor ne kaun sa test" is not a
+  // place question at all, so "doctor" is not in the head.
+  /\b(hospital|aspatal|centre|center)\b.{0,40}\bkaun\s*s[aie]\s*(hai|hain|hoga|\?|$)/i,
+  // Hinglish / Hindi proximity: "Darbhanga ke paas", "X ke nazdeek", "X ke aas-paas" (#212).
+  // "X ke paas Y hai" is also the possession form ("papa ke paas cancer hai"), so
+  // the tail must seek a place: a facility word, or ilaj/treatment with kahan.
+  /\b\w+\s+ke\s+(paas|pas|nazd[ie]+k|najd[ie]+k|aas[-\s]*paas)\b.*\b(hospital|aspatal|centre|center|oncolog|(?:ilaj|treatment)\b.*\b(?:kahan|kaha|kidhar))/i,
+  /\S+\s+के\s+(पास|नज़दीक|नजदीक|आस-पास|आसपास).*(अस्पताल|हॉस्पिटल|कहाँ|कहां|किधर)/,
   /\b(biopsy|report)\s*(aaya|aa\s*gaya|mil\s*gaya)\b/i,
   /\baage\s*kya\s*(karna|kare|hoga)\b/i,
 ];
@@ -221,6 +235,21 @@ export function classifyFastPath(userText: string): AgenticIntentResult | null {
       detailedIntent: null,
       confidence: isCrisis ? 1.0 : 0.85,
       reasoning: `Psychosocial pattern matched (${psychoMatches.length} patterns, crisis=${isCrisis})`,
+      isRuleBased: true,
+    };
+  }
+
+  // NAVIGATION for a hospital or place question, BEFORE the money check
+  // (issue #260). "Cancer hospitals in Bangalore that accept Ayushman card"
+  // asks where to go. Checked after the emergency and psychosocial screens,
+  // which keep their order. A message with medical content keeps the routing
+  // it had before (practical/practical-router.ts states the rule).
+  if (!hasMedicalContent(text) && allWordsKnown(text) && isPlaceSeekingQuestion(text)) {
+    return {
+      category: "NAVIGATION",
+      detailedIntent: null,
+      confidence: 0.9,
+      reasoning: "Hospital or place question (checked before schemes)",
       isRuleBased: true,
     };
   }
