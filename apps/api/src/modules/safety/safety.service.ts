@@ -13,7 +13,7 @@ import {
 } from "./safety.rules";
 import { SafetyResult, TEMPLATES } from "./safety.templates";
 import { canonicalizeCasualEnglish, normalizeForMatch } from "./text-normalizer";
-import { isAboutSomeoneElsesSuicidalThoughts, sharesSomeoneElsesSuicidalThoughts } from "./someone-else-crisis";
+import { isAboutSomeoneElsesSuicidalThoughts, writerAlsoAtRisk } from "./someone-else-crisis";
 
 @Injectable()
 export class SafetyService {
@@ -33,7 +33,7 @@ export class SafetyService {
     // below, which carry no helplines. The test is conservative: any first-
     // person wording keeps the self-harm template.
     const caregiverReport = isAboutSomeoneElsesSuicidalThoughts(t);
-    if (sharesSomeoneElsesSuicidalThoughts(t)) return TEMPLATES.selfHarm();
+    if (writerAlsoAtRisk(t)) return TEMPLATES.selfHarm();
     if (!caregiverReport && SELF_HARM_PATTERNS.some((re) => re.test(t) || re.test(casual))) {
       return TEMPLATES.selfHarm();
     }

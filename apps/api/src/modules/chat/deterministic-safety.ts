@@ -91,9 +91,17 @@ export function screenDeterministicSafety(text: string, deps: SafetyScreenDeps):
   const hasUrgencyIndicators = deps.abstention.hasUrgencyIndicators(text);
   const mentalHealth = deps.empathy.detectMentalHealthNeed(text);
 
+  // PR #201: when the only emergency is chest pain and the writer is
+  // suicidal ("I want to die, so much pain in my chest from crying"), the
+  // self-harm reply wins. It also gives 112, and adds the helplines.
+  const chestPainOnly =
+    emergency.isEmergency && emergency.matchedPatterns.length > 0 && emergency.matchedPatterns.every((l) => /chest_pain/.test(l));
   let gate: SafetyGate = "none";
-  if (emergency.isEmergency) gate = "emergency";
+  if (emergency.isEmergency && !(chestPainOnly && safety.classification === "self_harm")) gate = "emergency";
   else if (safety.classification !== "normal") gate = "safety";
+  // PR #201: a caregiver's report of someone else's suicidal thoughts gets
+  // the helplines before the urgency path, which carries no helplines.
+  else if (mentalHealth.isCrisis && mentalHealth.aboutSomeoneElse) gate = "mental_health_crisis";
   else if (hasUrgencyIndicators) gate = "urgency";
   else if (mentalHealth.isCrisis) gate = "mental_health_crisis";
   else if (mentalHealth.needsSupport) gate = "mental_health_support";

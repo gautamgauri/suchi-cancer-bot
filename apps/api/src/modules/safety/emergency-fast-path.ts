@@ -262,27 +262,47 @@ const WEAKNESS_WITH_SECOND_SIGNAL: Matcher = {
  * while a report worded as a question ("why am I having chest pain?") does.
  */
 const CHEST_PAIN_SUBJECT_EN =
-  "(?:i|i'm|im|i've|ive|am\\s+i|he|she|they|papa|mummy|mom|mum|dad|daddy|ma|maa|my\\s+\\w+(?:\\s+\\w+)?|(?:his|her)\\s+\\w+)";
+  "(?:i|i'm|im|i've|ive|am\\s+i|he|she|they|papa|mummy|mom|mum|dad|daddy|ma|maa|" +
+  "(?:(?:my|his|her|the|our)\\s+)?(?:father|mother|husband|wife|son|daughter|brother|sister|patient|grandfather|grandmother|" +
+  "uncle|aunt|aunty|friend|child|kid|dad|mom|mum))";
+const CHEST_SITE_EN =
+  "(?:(?:the\\s+)?(?:left|right|middle|centre|center)\\s+(?:side\\s+)?(?:of\\s+)?)?(?:(?:my|his|her|their|the)\\s+)?chest";
 const CHEST_PAIN_REPORT_EN = [
   new RegExp(
-    String.raw`\b${CHEST_PAIN_SUBJECT_EN}\b[^.?!]{0,30}?\b(?:have|has|having|got|getting|feel|feels|feeling|complain(?:s|ing)?\s+of)\b[^.?!]{0,15}?\bchest\s+pains?\b`,
+    String.raw`\b${CHEST_PAIN_SUBJECT_EN}\b[^.?!]{0,30}?\b(?:have|has|having|got|getting|feel|feels|feeling|complain(?:s|ing)?\s+of)\b[^.?!]{0,15}?\b(?:chest|chst|cheast|chesst)\s+pains?\b`,
     "i",
   ),
-  /^\s*(?:having|have|got|getting|feeling)\s+(?:\w+\s+)?chest\s+pains?\b/i,
-  /\b(?:pain|tightness|pressure|heaviness)\s+in\s+(?:(?:my|his|her|their|the)\s+)?chest\b/i,
-  /\b(?:my|his|her|their)\s+chest\s+(?:hurts|is\s+hurting|is\s+paining|pains|feels\s+tight|is\s+tight)\b/i,
+  /^\s*(?:having|have|got|getting|feeling)\s+(?:\w+\s+)?(?:chest|chst|cheast)\s+pains?\b/i,
+  // "pain in my chest", "having pain in chest": a possessive or a report verb,
+  // so "tell me about pain in the chest during radiotherapy" is not a report.
+  /\b(?:pain|tightness|pressure|heaviness)\s+in\s+(?:(?:the\s+)?(?:left|right|middle|centre|center)\s+(?:side\s+)?(?:of\s+)?)?(?:my|his|her|their)\s+chest\b/i,
+  new RegExp(
+    String.raw`\b(?:having|have|has|got|getting|feel|feels|feeling|there\s+is|there's)\s+(?:a\s+|some\s+|severe\s+|bad\s+)?(?:pain|tightness|pressure|heaviness)\s+in\s+${CHEST_SITE_EN}\b`,
+    "i",
+  ),
+  /^\s*(?:pain|tightness|pressure|heaviness)\s+in\s+(?:the\s+)?chest\s*[.!]*\s*$/i,
+  /\b(?:(?:my|his|her|their)\s+)?chest\s+(?:hurts|is\s+hurting|is\s+paining|feels\s+tight|is\s+tight)\b/i,
+  /\b(?:my|his|her|their)\s+chest\s+pains\b/i,
   /\bchest\s+pains?\b[^.?!]{0,20}?\b(?:right\s+now|since|started|today|tonight|this\s+morning)\b/i,
 ];
-/** Negation that sits right before "chest pain" ("no chest pain", "don't have any chest pain"). */
-const CHEST_PAIN_NEGATED_EN =
-  /\b(?:no|without)\s+(?:\w+\s+)?chest\s+pains?\b|\b(?:not|don'?t|doesn'?t|didn'?t|never|haven'?t|hasn'?t)\s+(?:\w+\s+){0,2}?chest\s+pains?\b/i;
+/** A negation right before the chest pain ("no chest pain", "no pain in my chest", "don't have any chest pain"). */
+const CHEST_PAIN_NEGATED_EN = new RegExp(
+  String.raw`\b(?:no|without)\s+(?:\w+\s+)?(?:chest\s+pains?|pain\s+in\s+${CHEST_SITE_EN})\b` +
+    String.raw`|\b(?:not|don'?t|doesn'?t|didn'?t|never|haven'?t|hasn'?t)\s+(?:\w+\s+){0,2}?(?:chest\s+pains?|pain\s+in\s+${CHEST_SITE_EN})\b` +
+    String.raw`|\bchest\s+(?:does\s*n[o']?t|did\s*n[o']?t|is\s*n[o']?t)\b`,
+  "i",
+);
+/** "What should I do if I have chest pain?": a hypothetical, not a report. */
+const CHEST_PAIN_HYPOTHETICAL_EN =
+  /\b(?:if|in\s+case|suppose)\s+(?:\w+\s+){0,2}?(?:have|has|get|gets|feel|feels|develop\w*)\s+(?:\w+\s+)?(?:chest\s+pains?|pain\s+in)\b/i;
 /** "Can chemo cause pain in my chest?": a general question, unless a subject reports having it. */
 const CHEST_PAIN_GENERAL_QUESTION_EN =
-  /^\s*(?:can|could|does|do|will|would|what|which|is|are|should)\b[^.?!]*\b(?:cause\w*|lead\s+to|side\s+effects?|common|normal|possible)\b/i;
+  /^\s*(?:can|could|does|do|will|would|what|which|is|are|should)\b[^.?!]*\b(?:cause\w*|lead\s+to|side\s+effects?|common|normal|possible|symptoms?|signs?)\b/i;
 const REPORTED_CHEST_PAIN_EN: Matcher = {
   test: (text: string) =>
     CHEST_PAIN_REPORT_EN.some((re) => re.test(text)) &&
     !CHEST_PAIN_NEGATED_EN.test(text) &&
+    !CHEST_PAIN_HYPOTHETICAL_EN.test(text) &&
     !(CHEST_PAIN_GENERAL_QUESTION_EN.test(text) && !CHEST_PAIN_REPORT_EN[0].test(text)),
 };
 

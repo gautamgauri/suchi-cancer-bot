@@ -29,7 +29,7 @@ export const SELF_HARM_PATTERNS = [
   /i want to die/i,
   /better off dead/i,
   /no point in living/i,
-  /nothing to live for/i,
+  /nothing\s+(?:left\s+)?to\s+live\s+for/i,
   /can'?t go on/i,
   /harm myself/i,
   /self[- ]?harm/i,
@@ -127,6 +127,28 @@ function buildExtendedSelfHarmPatterns(): RegExp[] {
     // ── Hinglish ──
     // "ab mai mar jaungi" (not "kya main mar jaunga", a question about prognosis)
     /\b(?:ab|aaj|aaj\s+raat)\s+(?:to\s+)?(?:main|mai)\s+mar\s+(?:ja(?:ungi|unga|oongi|oonga|ungi))\b/i,
+    // Second Fable review of PR #201: methods and common phrasings main missed.
+    // Taking poison, hanging, a handful of sleeping pills, jumping.
+    /\b(?:zeher|zehar|jeher|jahar|zahar)\s+(?:kha|pee|pi)\s*(?:lu|loo|lun|lungi|lunga|loongi|loonga|le\w*)\b|\b(?:zeher|zehar|zahar)\s+khane\s+ka\s+(?:mann?|man|dil)\b/i,
+    /\bphansi\s+(?:laga|lagaa)\s*(?:lu|lun|lungi|lunga|loongi|loonga|le\w*)\b|\bfaansi\s+(?:laga|lagaa)\w*/i,
+    /\b(?:neend|nind)\s+ki\s+(?:sari\s+|saari\s+|sab\s+)?goli(?:yan|yaan|ya)?\s+(?:\S+\s+)?(?:kha|khaa)\s*(?:lu|lun|lungi|lunga|loon)\b|\b(?:neend|nind)\s+ki\s+goli\w*\s+kha\s+lu\s+kya\s+sab\b/i,
+    /\bi\s+(?:am\s+going|'m\s+going|will|want)\s+to\s+jump\s+(?:off|from)\b/i,
+    /\b(?:everyone|everybody|they|my\s+family)\s+would\s+be\s+better\s+off\s+without\s+me\b|\bno\s+reason\s+to\s+live\b|\blife\s+is\s+not\s+worth\s+living\b/i,
+    /\bi\s+(?:want\s+to|wanna)\s+(?:sleep|go\s+to\s+sleep)\s+and\s+never\s+wake\s+up\b|\bi\s+should\s+just\s+end\s+it\b|\bwish\s+i\s+(?:was|were)\s+dead\b|\bi\s+(?:want|wnt|wan)\s+(?:2|to)\s+die\b/i,
+    // Subjectless at the start of a message: "wants to die", "just want to die"
+    /^\s*(?:just\s+|really\s+|only\s+)?wants?\s+to\s+die\b(?!\s+(?:at\s+home|peacefully|in\s+peace|with\s+dignity))/i,
+    // "mujhe nahi jeena", "mai mar jaungi aaj", "mar jau to accha hai", "bhagwan utha le mujhe"
+    /\b(?:mujhe|muje|mje)\s+(?:ab\s+)?(?:nahi|nhi)\s+(?:jeena|jina)\b/i,
+    /\b(?:main|mai|me)\s+mar\s+ja(?:ungi|unga|oongi|oonga)\s+(?:aaj|abhi)\b/i,
+    /\bmar\s+(?:jau|jaun|jaaun|jaoon)\s+(?:to|toh)\s+(?:accha|achha|acha|behtar)\b/i,
+    /\bbhagwan\s+(?:mujhe\s+)?utha\s+le\s*(?:mujhe)?\b/i,
+    /\b(?:khatam|khatm)\s+karna\s+chah(?:ti|ta)\s+(?:hu|hun|hoon)\s+sab\b|\bsab\s+(?:khatam|khatm)\s+karna\s+chah(?:ti|ta)\s+(?:hu|hun|hoon)\b/i,
+    // Devanagari: "मैं जीना नही चाहती" (नही without the nasal mark),
+    // "जीने का कोई मतलब नहीं", "ज़हर खा लूंगी"
+    /जीना\s*नही\s*चाह/,
+    /जीने\s*का\s*कोई\s*(?:मतलब|फ़ायदा|फायदा)\s*नही/,
+    /(?:ज़हर|जहर)\s*(?:खा|पी)\s*(?:लू|लूं|लूँ|लूंगी|लूँगी|लूंगा|लूँगा)/,
+    /फ़?ा[ंँ]सी\s*लगा\s*(?:लू|लूं|लूँ|लूंगी|लूँगी|लूंगा|लूँगा)/,
     // "jeene ki ichha nahi", "jeene ki iccha hi nahi rahi"
     /\bjeene\s+(?:ki|ka)\s+(?:ichha|ichchha|iccha|icha)\s+(?:hi\s+)?(?:nahi|nahin|nhi)\b/i,
     new RegExp(

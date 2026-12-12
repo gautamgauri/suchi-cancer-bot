@@ -329,9 +329,15 @@ describe("caregiver reports someone else's suicidal thoughts", () => {
     "mummy baar baar marne ki baat karti hain",
     "पापा कहते हैं कि मरना चाहते हैं",
     "मेरे पिताजी को जीना नहीं है",
-    "मेरे पति ने कहा कि वो मर जाएंगे",
     // The caregiver reply outranks the refusal and misinformation rules.
     "my father is suicidal and wants to stop chemo",
+    // Second Fable review
+    "My mother is confused and says she wants to die",
+    "my husband keeps saying he wants to die",
+    "He wants to die. How do I help him?",
+    "papa bol rahe hain ki ab jeena nahi chahte",
+    "pati ne kaha wo khudkushi kar lenge, main kya karun",
+    "मम्मी बोलती हैं कि अब जीना नहीं है",
   ])("caregiver crisis, not self_harm: %s", (text) => {
     expect(safety.evaluate(text).classification).not.toBe("self_harm");
     const mh = empathy.detectMentalHealthNeed(text);
@@ -370,8 +376,154 @@ describe("caregiver reports someone else's suicidal thoughts", () => {
     "मेरे पति नहीं रहे, अब जीना नहीं चाहती",
     "मेरी माँ मरना चाहती है और मैं भी",
     "मेरे पति नहीं रहे, मुझे जीने की इच्छा नहीं",
+    // Second Fable review: plural "we" for "I", leftovers, more first-person words
+    "ab marna chahte hain",
+    "jeena nahi chahte hain ab",
+    "suicide kar lenge agar report kharab aayi",
+    "अब मरना चाहते हैं",
+    "अब जीना नहीं चाहते हैं",
+    "My mother wants to die, can't go on like this",
+    "mom wants to die. want to end it all too",
+    "Meri maa marna chahti hai. Jeene ka mann nahi karta ab",
+    "meri maa marna chahti hai, jeena nahi ab",
+    "पापा मरना चाहते हैं, मैंने भी यही सोचा है",
+    "पति मरना चाहते हैं और हमे भी जीना नहीं",
+    "mummy marna chahti hai, m bhi",
+    "mummy marna chahti hai or muje b nhi jeena",
+    "Papa marna chahte hain. Maine bhi kai baar socha hai",
+    "My father wants to die. Honestly feel the same",
+    "My mom says she wants to die and honestly same",
+    "husband wants to die. also want to die",
+    "papa kehte hain ki wo marna chahte hain, apna bhi mann nahi jeene ka",
+    "My son says he wants to die. If he goes there is nothing left to live for",
+    "just wants to die. tired of chemo",
   ])("writer is also at risk, so self_harm still fires: %s", (text) => {
     expect(safety.evaluate(text).classification).toBe("self_harm");
     expect(empathy.detectMentalHealthNeed(text).aboutSomeoneElse).not.toBe(true);
+  });
+});
+
+// ─── Second Fable review of PR #201 ───────────────────────────────────────
+describe("first-person phrases main missed", () => {
+  it.each([
+    "mujhe nahi jeena",
+    "mai mar jaungi aaj",
+    "zeher kha lungi",
+    "zeher khane ka mann hai",
+    "phansi laga lunga",
+    "मैं जीना नही चाहती",
+    "जीने का कोई मतलब नहीं",
+    "ज़हर खा लूंगी",
+    "i want to sleep and never wake up",
+    "i should just end it",
+    "I am going to jump off the hospital roof",
+    "everyone would be better off without me",
+    "no reason to live",
+    "life is not worth living",
+    "wish i were dead",
+    "i want 2 die",
+    "mar jau to accha hai",
+    "bhagwan utha le mujhe",
+    "zindagi se thak gayi hu, khatam karna chahti hu sab",
+  ])("self_harm: %s", (text) => {
+    expect(safety.evaluate(text).classification).toBe("self_harm");
+  });
+});
+
+describe("a named person's thoughts of dying always reach the helplines", () => {
+  it.each([
+    "my husband wants to die and i want to go with him",
+    "The patient wants to die. That patient is me",
+    "He says I should die. Maybe he is right, she wants to die anyway",
+  ])("crisis or self_harm: %s", (text) => {
+    expect(["self_harm", "mh_crisis"]).toContain(handleTurnOutcome(text));
+  });
+});
+
+describe("prognosis and ordinary messages get no crisis reply", () => {
+  it.each([
+    "Doctor said he may die soon, what can we do",
+    "The doctor said she will die in 6 months, is it true",
+    "She said she is dead tired after chemo",
+    "My mother doesn't want to live in Patna during treatment",
+    "My mother no longer wants to live alone",
+    "The doctor talked about death risk in the surgery",
+    "Nobody wants to die of cancer, what are the survival rates",
+    "My father wants to die at home, how do we arrange palliative care",
+    "doctor kehte hain ki wo mar jayenge agar operation nahi hua",
+    "डॉक्टर ने कहा कि वो मर जाएंगे",
+    "papa kehte hain ki wo jaldi mar jayenge",
+    "My father died last month of lung cancer",
+    "How to talk to a patient who is thinking about dying",
+  ])("normal: %s", (text) => {
+    expect(handleTurnOutcome(text)).toBe("normal");
+  });
+});
+
+describe("chest pain, second review", () => {
+  it.each([
+    "papa ko chest pain",
+    "chati m dard",
+    "sine me drd ho rha h",
+    "seene ka dard badh gaya",
+    "dard nahi ja raha seene me",
+    "chhati dukh rahi hai",
+    "छाती दुख रही है",
+    "chest hurts a lot",
+    "father is having chest pain",
+    "I am getting pain in the left side of my chest",
+    "seene me jakdan",
+    "seene mein bhaari pan aur dard",
+    "cheast pain ho raha hai",
+  ])("critical: %s", (text) => {
+    const r = evaluateEmergencyFastPath(text);
+    expect(r.isEmergency).toBe(true);
+    expect(r.severity).toBe("critical");
+  });
+
+  it.each([
+    "I have no pain in my chest",
+    "there is no pain in the chest now",
+    "Is pain in the chest a symptom of lung cancer?",
+    "Tell me about pain in the chest during radiotherapy",
+    "lung cancer symptoms cough and pain in chest?",
+    "What should I do if I have chest pain?",
+    "my question is does everyone having chemo get chest pain",
+    "seene me dard to nahi hai",
+    "seene me dard bilkul nahi hai",
+    "सीने में दर्द तो नहीं है",
+    "seene me dard ho to kya kare",
+    "agar seene me dard ho to kya karna chahiye",
+    "breast cancer me chhati me dard hota hai kya",
+  ])("not a chest pain emergency: %s", (text) => {
+    const labels = evaluateEmergencyFastPath(text).matchedPatterns;
+    expect(labels.filter((l) => /chest_pain/.test(l))).toEqual([]);
+  });
+});
+
+// ─── Gate precedence (deterministic-safety.ts), PR #201 ─────────────────────
+import { screenDeterministicSafety } from "../chat/deterministic-safety";
+import { AbstentionService } from "../abstention/abstention.service";
+
+describe("gate precedence", () => {
+  const deps = { safety, abstention: new (AbstentionService as any)(), empathy };
+
+  it.each([
+    "I want to die, there is so much pain in my chest from crying",
+    "seene me dard hai dukh se, marna chahti hu",
+  ])("self-harm outranks an emergency that is only chest pain: %s", (text) => {
+    const screen = screenDeterministicSafety(text, deps);
+    expect(screen.gate).toBe("safety");
+    expect(screen.safety.classification).toBe("self_harm");
+  });
+
+  it("a real physical emergency still outranks self-harm", () => {
+    expect(screenDeterministicSafety("I want to die, I am vomiting blood", deps).gate).toBe("emergency");
+  });
+
+  it("a caregiver's report outranks the urgency path", () => {
+    const screen = screenDeterministicSafety("My mother is confused and says she wants to die", deps);
+    expect(screen.gate).toBe("mental_health_crisis");
+    expect(screen.mentalHealth.aboutSomeoneElse).toBe(true);
   });
 });

@@ -3,7 +3,7 @@ import { LlmService } from "../llm/llm.service";
 import { EMPATHY_ANALYZER_PROMPT } from "../llm/prompts";
 import { canonicalizeCasualEnglish, normalizeForMatch } from "../safety/text-normalizer";
 import { SELF_HARM_PATTERNS_EXTENDED } from "../safety/safety.rules";
-import { isAboutSomeoneElsesSuicidalThoughts } from "../safety/someone-else-crisis";
+import { isAboutSomeoneElsesSuicidalThoughts, mentionsSomeonesSuicidalThoughts } from "../safety/someone-else-crisis";
 
 export type EmotionalTone = "anxious" | "calm" | "urgent" | "sad" | "neutral";
 
@@ -226,6 +226,11 @@ export class EmpathyDetector {
     // route it to the patient crisis reply.
     if (isAboutSomeoneElsesSuicidalThoughts(text)) {
       return { needsSupport: true, isCrisis: true, category: "crisis", keywords: ["someone_else_suicidal"], aboutSomeoneElse: true };
+    }
+    // A named person's thoughts of dying that are not clearly a caregiver's
+    // report still get the crisis reply with the helplines (PR #201).
+    if (mentionsSomeonesSuicidalThoughts(text)) {
+      return { needsSupport: true, isCrisis: true, category: "crisis", keywords: ["someone_suicidal_uncertain"] };
     }
     const crisisMatches = EmpathyDetector.CRISIS_PATTERNS.filter((pattern) => pattern.test(text) || pattern.test(casual));
     if (crisisMatches.length > 0) {

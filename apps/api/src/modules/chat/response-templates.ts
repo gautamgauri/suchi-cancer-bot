@@ -487,6 +487,8 @@ Cancer is incredibly hard, and the emotional weight can feel unbearable at times
 
 Please also tell their oncology team. Many cancer hospitals have a counsellor or psycho-oncology service who can help.
 
+If you are having thoughts like this yourself, these numbers are for you too. Please call one of them now.
+
 You are not alone in this either. I'm still here, so ask me anything about their care or about looking after yourself.`;
   }
 
