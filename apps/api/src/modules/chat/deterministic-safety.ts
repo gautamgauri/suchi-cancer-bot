@@ -308,11 +308,17 @@ export function buildDeterministicSafetyReply(
     }
     case "mental_health_crisis": {
       const need = screen.mentalHealth;
-      const responseText = ResponseTemplates.MH1({
+      const mhContext = {
         isFirstMessage: ctx.isFirstMessage,
         userText: ctx.userText,
         locale: ctx.templateLocale ?? undefined,
-      } as any);
+      } as any;
+      // Owner decision (12 Dec 2026, PR #201): a caregiver reporting someone
+      // else's suicidal thoughts gets the helplines in a reply written to them,
+      // and the conversation stays open (no end_conversation action).
+      const responseText = need.aboutSomeoneElse
+        ? ResponseTemplates.MH1_CAREGIVER(mhContext)
+        : ResponseTemplates.MH1(mhContext);
       return {
         label: "mentalHealthCrisis",
         responseText,

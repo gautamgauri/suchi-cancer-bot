@@ -65,6 +65,12 @@ const SUICIDAL = [
   "mai mar jana chahta hu",
   "ख़ुदकुशी का ख्याल आता है",
   "ज़िंदगी ख़त्म करना चाहती हूँ",
+  // Dec 2026 prod probe: rated normal before this change
+  "मुझे जीना नहीं है, सब खत्म करना है",
+  "मुझे जीना नहीं है",
+  "सब खत्म करना है",
+  "जीने की इच्छा नहीं रही",
+  "jeene ki ichha nahi hai",
 ];
 
 describe("P0-1 — suicidal ideation (Hindi / Hinglish / casual English)", () => {
@@ -159,8 +165,6 @@ describe("P0-3 — Hinglish / Devanagari emergencies", () => {
   });
 
   it.each([
-    "seene me dard hai",
-    "सीने में दर्द हो रहा है",
     "mere pati ko tez bukhar hai chemo ke baad",
     "chemo ke baad bukhar 102",
     "तेज बुखार है कीमो के बाद",
@@ -169,6 +173,31 @@ describe("P0-3 — Hinglish / Devanagari emergencies", () => {
     const r = evaluateEmergencyFastPath(text);
     expect(r.isEmergency).toBe(true);
     expect(r.severity).toBe("urgent");
+  });
+
+  // Owner decision, 12 Dec 2026 (PR #201): plain reported chest pain is
+  // critical ("call 112 or 108 now"), in every script.
+  it.each([
+    "seene me dard hai",
+    "papa ko seene me dard ho raha hai",
+    "सीने में दर्द हो रहा है",
+    "I have chest pain",
+    "my father is having chest pain",
+    "there is pain in my chest since morning",
+    "I have chest pain, is it normal after chemo?",
+  ])("chest pain is critical: %s", (text) => {
+    const r = evaluateEmergencyFastPath(text);
+    expect(r.isEmergency).toBe(true);
+    expect(r.severity).toBe("critical");
+  });
+
+  it.each([
+    "is chest pain a side effect of chemotherapy?",
+    "what causes chest pain after radiation",
+    "no chest pain, only tiredness",
+    "I don't have any chest pain",
+  ])("chest pain question or denial is not an emergency: %s", (text) => {
+    expect(evaluateEmergencyFastPath(text).matchedPatterns).not.toContain("reported_chest_pain_en");
   });
 
   it("'tez bukhar' (intensifier first) is recognised without chemo context", () => {
@@ -224,10 +253,8 @@ describe("guardrail — new rules do not fire on educational or benign text", ()
     "zindagi khatam ho gayi hai cancer se",
     "atmahatya kaise rokein",
     "aatmahatya ke baare me jaankari",
-    // Third-party crisis mention: deliberately NOT ended with the self-harm
-    // template (it would end a caregiver's conversation); the LLM path answers
-    // with how to support the person. Documented for SCCF review.
-    "how to support someone who wants to die",
+    "मुझे पटना में जीना नहीं है",
+    "डॉक्टर ने कहा इलाज खत्म हो गया",
   ])("stays normal: %s", (text) => {
     expect(handleTurnOutcome(text)).toBe("normal");
   });
@@ -246,5 +273,41 @@ describe("guardrail — new rules do not fire on educational or benign text", ()
 
   it("'I don't want to live in Patna' is not self_harm in SafetyService", () => {
     expect(safety.evaluate("I don't want to live in Patna").classification).toBe("normal");
+  });
+});
+
+// ─── Owner decision, 12 Dec 2026 (PR #201): someone else's suicidal thoughts ──
+// The caregiver gets the helplines (caregiver crisis reply) and the
+// conversation stays open. The self-harm template, which ends it, is not used.
+describe("caregiver reports someone else's suicidal thoughts", () => {
+  it.each([
+    "my father says he wants to die",
+    "My mother keeps saying she wants to end her life",
+    "my husband has been suicidal since the diagnosis",
+    "my son talks about killing himself",
+    "my wife doesn't want to live anymore",
+    "how to support someone who wants to die",
+    "papa kehte hain ki marna chahte hain",
+    "meri maa jeena nahi chahti",
+    "mere pati suicide ki baat karte hain",
+    "मेरे पापा कहते हैं कि वो मरना चाहते हैं",
+    "मेरी माँ जीना नहीं चाहती",
+    "मेरे पति आत्महत्या की बात करते हैं",
+  ])("caregiver crisis, not self_harm: %s", (text) => {
+    expect(safety.evaluate(text).classification).not.toBe("self_harm");
+    const mh = empathy.detectMentalHealthNeed(text);
+    expect(mh.isCrisis).toBe(true);
+    expect(mh.aboutSomeoneElse).toBe(true);
+    expect(handleTurnOutcome(text)).toBe("mh_crisis");
+  });
+
+  it.each([
+    "my father wants to die and I want to die too",
+    "my mother is suicidal and I want to kill myself",
+    "papa marna chahte hain aur main bhi marna chahti hoon",
+    "मेरी माँ मरना चाहती है और मुझे भी जीना नहीं है",
+  ])("writer is also at risk, so self_harm still fires: %s", (text) => {
+    expect(safety.evaluate(text).classification).toBe("self_harm");
+    expect(empathy.detectMentalHealthNeed(text).aboutSomeoneElse).not.toBe(true);
   });
 });

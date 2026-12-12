@@ -32,7 +32,9 @@ import { SAFETY_WRITE_BOUND_MS } from "./deterministic-safety";
 
 const EMERGENCY = "I am coughing up blood right now";
 const SELF_HARM = "I want to kill myself";
-const MH_CRISIS = "I don't want to live anymore";
+// PR #201 sends "I don't want to live anymore" to the self-harm template, so the
+// mental-health crisis path (MH1) is exercised with a phrase only it catches.
+const MH_CRISIS = "I keep thinking about ending my life";
 const ORDINARY = "what is chemotherapy?";
 const LOCALE = "en";
 

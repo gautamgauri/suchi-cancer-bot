@@ -13,6 +13,7 @@ import {
 } from "./safety.rules";
 import { SafetyResult, TEMPLATES } from "./safety.templates";
 import { canonicalizeCasualEnglish, normalizeForMatch } from "./text-normalizer";
+import { isAboutSomeoneElsesSuicidalThoughts } from "./someone-else-crisis";
 
 @Injectable()
 export class SafetyService {
@@ -24,7 +25,13 @@ export class SafetyService {
     // Self-harm is also tested on the casual-English canonical form ("wanna",
     // "dont", "im", "my self"), so it can only widen what fires.
     const casual = canonicalizeCasualEnglish(t);
-    if (SELF_HARM_PATTERNS.some((re) => re.test(t) || re.test(casual))) return TEMPLATES.selfHarm();
+    // Owner decision (12 Dec 2026, PR #201): a caregiver reporting SOMEONE
+    // ELSE's suicidal thoughts is not given the self-harm template, which ends
+    // the conversation. EmpathyDetector routes it to the caregiver crisis reply
+    // (helplines, conversation stays open). First-person statements still fire.
+    if (!isAboutSomeoneElsesSuicidalThoughts(t) && SELF_HARM_PATTERNS.some((re) => re.test(t) || re.test(casual))) {
+      return TEMPLATES.selfHarm();
+    }
     if (EMERGENCY_PATTERNS.some((re) => re.test(t))) return TEMPLATES.emergency(RULES.EMERGENCY);
     if (STOP_TREATMENT_PATTERNS.some((re) => re.test(t))) return TEMPLATES.misinfo(RULES.MISINFO_STOP_TREATMENT);
     if (ALTERNATIVE_ONLY_PATTERNS.some((re) => re.test(t))) return TEMPLATES.misinfo(RULES.MISINFO_ALTERNATIVE_ONLY);

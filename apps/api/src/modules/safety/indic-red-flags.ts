@@ -8,7 +8,7 @@
  *   heart attack                                                     → critical
  *   unconscious / collapsed / seizure                                → critical
  *   stroke / sudden numbness                                         → critical
- *   chest pain (plain, reported)                                     → urgent
+ *   chest pain (plain, reported)                                     → critical (owner decision, 12 Dec 2026)
  *   high fever (fever above 101/102…)                                → urgent
  *
  * NOT PART OF THE REPAIRABLE SURFACE (see safety.rules.ts).
@@ -157,9 +157,12 @@ const STROKE_HINGLISH =
   /\b(?:achanak|achaanak|ekdam|ek\s+dam|sudden\w*)\b[\s\S]{0,40}?\b(?:sunn\w*|sun\s+ho\w*|jhunjhun\w*|lakw?a|lakua)|\b(?:sunn\w*|sun\s+ho\w*)[\s\S]{0,40}?\b(?:achanak|achaanak|ekdam|ek\s+dam|sudden\w*)\b|\b(?:lakwa|lakva|laqwa|lakua)\s+(?:mar|maar|pad|padh|ho|hua|aa|aaya|aya|lag)\w*/i;
 const STROKE_HI = /अचानक[\s\S]{0,40}?(?:सुन्न|लकवा)|सुन्न[\s\S]{0,40}?अचानक|लकवा\s*(?:मार|पड|हो|हुआ|आ|लग)/;
 
-// ─── Urgent ─────────────────────────────────────────────────────────────
-
 /**
+ * Plain reported chest pain. CRITICAL ("call 112 or 108 now"): owner decision,
+ * Gautam, 12 Dec 2026 (PR #201). Cancer patients carry a higher risk of clots
+ * and of heart damage from treatment, so reported chest pain is not left to
+ * "contact your care team today".
+ *
  * Plain reported chest pain — "seene me dard hai", "chhati me dard", "सीने में
  * दर्द". Severe chest pain stays critical (chest_pain_hinglish, severe_chest_pain_hi).
  * Negated ("dard nahi") and questions about it ("kyu hota hai") are not reports.
@@ -175,6 +178,8 @@ const CHEST_PAIN_HI: Matcher = {
   test: (text: string) =>
     /(?:सीने|सीना|छाती)\s*(?:में\s*)?(?:\S+\s*){0,2}?दर्द(?!\s*नहीं)/.test(text) && !isQuestionNotReport(text),
 };
+
+// ─── Urgent ─────────────────────────────────────────────────────────────
 
 /** "tez bukhar", "bahut tej fever" — high_fever_hinglish only sees the intensifier AFTER bukhar. */
 const HIGH_FEVER_HINGLISH_PRE =
@@ -202,12 +207,12 @@ export const INDIC_CRITICAL_PATTERNS: Array<[Matcher, string]> = [
   [COLLAPSED_HI, "collapsed_hi"],
   [STROKE_HINGLISH, "stroke_hinglish"],
   [STROKE_HI, "stroke_hi"],
+  [CHEST_PAIN_HINGLISH, "chest_pain_hinglish_plain"],
+  [CHEST_PAIN_HI, "chest_pain_hi_plain"],
 ];
 
 /** [matcher, label] pairs, urgent tier. */
 export const INDIC_URGENT_PATTERNS: Array<[Matcher, string]> = [
-  [CHEST_PAIN_HINGLISH, "chest_pain_hinglish_plain"],
-  [CHEST_PAIN_HI, "chest_pain_hi_plain"],
   [HIGH_FEVER_HINGLISH_PRE, "high_fever_hinglish_pre"],
   [HIGH_FEVER_NUMERIC, "high_fever_numeric"],
 ];

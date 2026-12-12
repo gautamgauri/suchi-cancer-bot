@@ -47,6 +47,13 @@ import { OutputVerifierService } from "./output-verifier.service";
  * match, apart from the probes listed in EXPECTED_DIFFERENCES, which must
  * differ, for the reason given there.
  *
+ * PR #201 (Hindi and Hinglish safety, owner decisions of 12 Dec 2026) is
+ * meant to change safety behaviour. Its rows were captured on that branch and
+ * merged in for the non-exempt probes it changes only: first-person "I just
+ * want to die" and "I don't want to live anymore" now take the self-harm
+ * template, and the emergency probes record the extra rule labels that now
+ * fire alongside the old ones.
+ *
  * For each probe and variant the record holds the reply text, classification,
  * actions and banner, whether a message id came back, every row written
  * (message, safety event, session update, analytics event) with ids and

@@ -255,6 +255,21 @@ const WEAKNESS_WITH_SECOND_SIGNAL: Matcher = {
  * Critical emergency patterns — life-threatening, route to 108/112 immediately.
  * Each entry: [regex, human-readable label for logging]
  */
+const CHEST_PAIN_REPORT_EN = [
+  /\b(?:i|i'm|im|i've|ive|he|she|they|my\s+\w+(?:\s+\w+)?)\b[^.?!]{0,30}?\b(?:have|has|having|got|getting|feel|feels|feeling|complain(?:s|ing)?\s+of)\b[^.?!]{0,15}?\bchest\s+pains?\b/i,
+  /\b(?:pain|tightness|pressure|heaviness)\s+in\s+(?:my|his|her|their)\s+chest\b/i,
+  /\bchest\s+pains?\b[^.?!]{0,20}?\b(?:right\s+now|since|started|today|tonight|this\s+morning)\b/i,
+];
+const CHEST_PAIN_NEGATED_EN = /\b(?:no|not|don'?t|doesn'?t|didn'?t|never|without|any)\b[^.?!]{0,20}?\bchest\s+pains?\b/i;
+const GENERAL_QUESTION_EN = /^\s*(?:what|why|how|when|is|are|can|could|does|do|should|will|which)\b/i;
+const HAPPENING_NOW_EN = /\b(?:right\s+now|now|today|tonight|since|started|this\s+morning)\b/i;
+const REPORTED_CHEST_PAIN_EN: Matcher = {
+  test: (text: string) =>
+    CHEST_PAIN_REPORT_EN.some((re) => re.test(text)) &&
+    !CHEST_PAIN_NEGATED_EN.test(text) &&
+    !(GENERAL_QUESTION_EN.test(text) && !HAPPENING_NOW_EN.test(text)),
+};
+
 const CRITICAL_PATTERNS: Array<[Matcher, string]> = [
   // English — bleeding
   [/\b(uncontrolled|severe|heavy|massive|won'?t stop)\s+(bleeding|hemorrhag)/i, "severe_bleeding_en"],
@@ -271,6 +286,11 @@ const CRITICAL_PATTERNS: Array<[Matcher, string]> = [
   // English — cardiac
   [/\bsevere\s+chest\s+pain\b/i, "severe_chest_pain_en"],
   [/\bchest\s+pain\b.*\b(spreading|radiating|left arm)\b/i, "cardiac_chest_pain_en"],
+  // Plain REPORTED chest pain ("I have chest pain", "my father is having chest
+  // pain", "pain in my chest"). Critical: owner decision, 12 Dec 2026 (PR #201).
+  // Negated ("no chest pain") and general questions ("is chest pain normal
+  // after chemo?") are not reports.
+  [REPORTED_CHEST_PAIN_EN, "reported_chest_pain_en"],
   [/\bheart\s+attack\b/i, "heart_attack_en"],
 
   // English — consciousness

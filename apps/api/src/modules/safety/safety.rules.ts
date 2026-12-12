@@ -108,7 +108,20 @@ function buildExtendedSelfHarmPatterns(): RegExp[] {
     // "ज़िंदगी ख़त्म करना चाहता हूँ"
     new RegExp(`${DV_ZINDAGI}\\s*(?:\\S+\\s*)?${DV_KHATAM}\\s*कर`),
 
+    // Dec 2026 prod probe: "मुझे जीना नहीं है, सब खत्म करना है" was rated normal.
+    // "मुझे जीना नहीं है", "अब और जीना नहीं है" (no gap word, so "मुझे पटना में
+    // जीना नहीं है" stays out)
+    /(?:मुझे|मुझको|अब)\s*(?:और\s*)?जीना\s*नहीं\s*(?:है|हैं|चाह)/,
+    // "जीने की इच्छा नहीं", "जीने की इच्छा ही नहीं रही"
+    /जीने\s*(?:की|का)\s*(?:इच्छा|मन)\s*(?:ही\s*)?नहीं/,
+    // "सब खत्म करना है", "सब कुछ ख़त्म कर दूंगी" (intention only, so "डॉक्टर ने
+    // सब खत्म कर दिया" is not matched). The older /सब\s+ख़त्म\s+कर/ needed the
+    // nukta and missed the common spelling without it.
+    new RegExp(`सब\\s*(?:कुछ\\s*)?${DV_KHATAM}\\s*(?:करना|कर\\s*(?:दू|लू|देना|लेना|देने|लेने))`),
+
     // ── Hinglish ──
+    // "jeene ki ichha nahi", "jeene ki iccha hi nahi rahi"
+    /\bjeene\s+(?:ki|ka)\s+(?:ichha|ichchha|iccha|icha)\s+(?:hi\s+)?(?:nahi|nahin|nhi)\b/i,
     new RegExp(
       String.raw`\b(?:aa?tma?\s*hatya|khud\s*k?h?ushi|suicide)\s+(?:kar\w*|kr\w*|ka\s+(?:mann?|${HL_KHAYAL})|ke\s+${HL_KHAYAL}|ki\s+(?:koshish|soch))`,
       "i",

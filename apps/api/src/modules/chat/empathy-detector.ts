@@ -3,6 +3,7 @@ import { LlmService } from "../llm/llm.service";
 import { EMPATHY_ANALYZER_PROMPT } from "../llm/prompts";
 import { canonicalizeCasualEnglish, normalizeForMatch } from "../safety/text-normalizer";
 import { SELF_HARM_PATTERNS_EXTENDED } from "../safety/safety.rules";
+import { isAboutSomeoneElsesSuicidalThoughts } from "../safety/someone-else-crisis";
 
 export type EmotionalTone = "anxious" | "calm" | "urgent" | "sad" | "neutral";
 
@@ -19,6 +20,8 @@ export interface MentalHealthNeedResult {
   isCrisis: boolean;
   category: MentalHealthCategory;
   keywords: string[];
+  /** Crisis reported about another person (caregiver). Helplines, conversation stays open. */
+  aboutSomeoneElse?: boolean;
 }
 
 /**
@@ -217,6 +220,13 @@ export class EmpathyDetector {
     // Crisis is also tested on the casual-English canonical form ("wanna",
     // "dont", "im", "my self") — strictly widening.
     const casual = canonicalizeCasualEnglish(text);
+    // Owner decision (12 Dec 2026, PR #201): someone else's suicidal thoughts
+    // get the caregiver crisis reply. Checked first so a first-person pattern
+    // that also matches third-person wording ("marna chahte hain") cannot
+    // route it to the patient crisis reply.
+    if (isAboutSomeoneElsesSuicidalThoughts(text)) {
+      return { needsSupport: true, isCrisis: true, category: "crisis", keywords: ["someone_else_suicidal"], aboutSomeoneElse: true };
+    }
     const crisisMatches = EmpathyDetector.CRISIS_PATTERNS.filter((pattern) => pattern.test(text) || pattern.test(casual));
     if (crisisMatches.length > 0) {
       matchedKeywords.push(...this.extractKeywords(text, EmpathyDetector.CRISIS_PATTERNS));
